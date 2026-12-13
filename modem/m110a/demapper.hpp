@@ -17,11 +17,18 @@
 // turbo-loop demapper (folds in decoder a-priori, returns extrinsic independent of
 // each bit's own prior).
 //
-// These soft LLRs are the decoder's input (via the deinterleaver, in encoder
-// order). The demapper ALWAYS emits max-log values. psk8_symbol is implemented
-// here; the demappers are declared, and their bodies arrive with the receiver
-// series. Teaching walkthrough:
+// These soft LLRs are the SISO decoder's input (via the deinterleaver, in encoder
+// order). The demapper ALWAYS emits max-log values; it is the SISO trellis - not
+// this file - that optionally recombines them with exact log-MAP (max*) when the
+// turbo engine's log_map lever is set (default OFF, opt-in). The turbo path passes
+// noise_variance as the equalizer's effective MMSE variance gain*(1-gain) (the CSI
+// contract in turbo_equalizer.cpp): as gain -> 1 that variance shrinks toward zero
+// and the emitted LLRs grow over-confident, which is why exact log-MAP is
+// mode-dependent (it helps the repetition/fast-fade modes but hurts the
+// over-confident slow-fade 600/1200 case). Teaching walkthrough:
 //   modem/m110a/demapper-and-deinterleaver-explainer.md
+//   turbo levers (log_map / probe_noise_tracking / extrinsic_damping, all opt-in,
+//   defaults unchanged) -> modem/m110a/turbo-equalizer-and-burst-decoder-explainer.md
 // =============================================================================
 
 namespace modem::m110a
@@ -37,9 +44,9 @@ using ::modem::common::Status;
 // and negative values favor 1.
 [[nodiscard]] Status psk8_soft_demapper(IQSample symbol, std::uint8_t source_bits, std::span<float> soft_bits) noexcept;
 
-// The a-priori-aware max-log demapper for the turbo equalizer.
+// - a-priori-aware max-log demapper for the turbo equalizer.
 // symbol_estimate is the equalizer output already derotated by the
-// scrambler (exactly as the body decoder derotates), modelled as
+// scrambler (exactly as extract_soft_data derotates), modelled as
 // symbol_gain * s(v) + w with w complex Gaussian of total variance
 // noise_variance, s(v) = psk8_symbol(mapped_tribit(v)) over the 2^source_bits
 // constellation points of the body mapping (Table XI/XII/XIII widths).

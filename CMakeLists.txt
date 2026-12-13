@@ -2,7 +2,8 @@
 # Copyright (C) 2026 Paul R. Decker (KG7HF)
 
 cmake_minimum_required(VERSION 3.25)
-project(modem_core LANGUAGES CXX)
+project(modem_core VERSION 0.3.0 LANGUAGES CXX)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,12 +23,8 @@ if(MODEM_CLANG_TIDY)
     set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY}")
 endif()
 
+include(cmake/PublicAle.cmake)
 add_library(modem_core STATIC
-    modem/common/status.cpp
-    modem/common/types.cpp
-    modem/common/dsp/timing_recovery.cpp
-    modem/common/fec/convolutional_k7.cpp
-    modem/common/waveform/waveform.cpp
     modem/m110a/transmitter.cpp
     modem/m110a/body_waveform.cpp
     modem/m110a/body_audio_stream_frontend.cpp
@@ -35,11 +32,13 @@ add_library(modem_core STATIC
     modem/m110a/synchronization.cpp
     modem/m110a/demapper.cpp
     modem/m110a/interleaver.cpp
-    modem/common/cir_equalizer.cpp
     modem/m110a/equalizer.cpp
     modem/m110a/receiver.cpp
 )
-target_include_directories(modem_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(modem_core PROPERTIES EXPORT_NAME M110A POSITION_INDEPENDENT_CODE ON)
+add_library(Modem::M110A ALIAS modem_core)
+target_link_libraries(modem_core PUBLIC Modem::Common)
+target_include_directories(modem_core PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 # The model-based (cir_mmse) body equalizer is a runtime choice for a host build; an embedded
 # build leaves it out, with its ~14 KiB of state on every receiver (Part 6). The macro is
@@ -164,12 +163,13 @@ add_executable(runner tests/runner.cpp)
 target_link_libraries(runner PRIVATE modem_test_bench)
 modem_copy_runtime(runner)
 
+set(MODEM_CATCH2_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/catch2" CACHE PATH "Catch2 source")
 # The Catch2 tests. Catch2 is an external test tool, a git submodule in external/catch2
 # fixed to one release (v3.16.0) by its commit. It builds only for the tests, never into
 # the modem. The modem builds without exceptions, and so does Catch2: a failed REQUIRE
 # ends that test's process, and each test case runs as its own CTest test.
 if(MODEM_BUILD_TESTS)
-    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/catch2/CMakeLists.txt)
+    if(NOT EXISTS ${MODEM_CATCH2_SOURCE_DIR}/CMakeLists.txt)
         message(FATAL_ERROR "The unit tests need Catch2, a git submodule. Run\n"
                             "  git submodule update --init\n"
                             "or configure with -DMODEM_BUILD_TESTS=OFF to build without the tests.")
@@ -178,9 +178,9 @@ if(MODEM_BUILD_TESTS)
     # Catch2 is not our code: clang-tidy, when it is on, checks our targets only.
     set(MODEM_SAVED_CLANG_TIDY "${CMAKE_CXX_CLANG_TIDY}")
     set(CMAKE_CXX_CLANG_TIDY "")
-    add_subdirectory(external/catch2 EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory("${MODEM_CATCH2_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/catch2" EXCLUDE_FROM_ALL SYSTEM)
     set(CMAKE_CXX_CLANG_TIDY "${MODEM_SAVED_CLANG_TIDY}")
-    list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/external/catch2/extras)
+    list(APPEND CMAKE_MODULE_PATH ${MODEM_CATCH2_SOURCE_DIR}/extras)
     include(Catch)
 
     add_executable(front_end_tests tests/front_end_tests.cpp)
@@ -233,7 +233,7 @@ endif()
 
 # --- Apply the warning/tooling flags to our own targets (GCC/Clang). ---
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(MODEM_OWN_TARGETS modem_core tx_demo modem_test_bench front_end_demo acquisition_demo first_path_demo equalizer_demo equalizer_compare runner)
+    set(MODEM_OWN_TARGETS modem_common modem_m141 modem_core tx_demo modem_test_bench front_end_demo acquisition_demo first_path_demo equalizer_demo equalizer_compare runner)
     if(MODEM_BUILD_TESTS)
         list(APPEND MODEM_OWN_TARGETS front_end_tests acquisition_tests delay_spread_tests first_path_tests equalizer_walkthrough_tests equalizer_tests runner_tests transmit_chain_tests units_tests)
     endif()
@@ -248,7 +248,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         endif()
         # The stack bound is a claim about the modem library and tx_demo; the bench and its
         # programs may hold a whole front end on the stack, so they are not part of it.
-        if(MODEM_STACK_USAGE AND (target STREQUAL "modem_core" OR target STREQUAL "tx_demo"))
+        if(MODEM_STACK_USAGE AND (target STREQUAL "modem_core" OR target STREQUAL "modem_common" OR target STREQUAL "modem_m141" OR target STREQUAL "tx_demo"))
             target_compile_options(${target} PRIVATE -fstack-usage)
         endif()
     endforeach()
@@ -301,3 +301,7 @@ if(MODEM_BUILD_TESTS)
     catch_discover_tests(transmit_chain_tests TEST_PREFIX "transmit: ")
     catch_discover_tests(units_tests TEST_PREFIX "units: ")
 endif()
+
+include(cmake/PublicM110Release.cmake)
+include(cmake/PublicAleTests.cmake)
+include(cmake/PublicInstall.cmake)

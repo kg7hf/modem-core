@@ -3,18 +3,19 @@
 
 /*
 ================================================================================
-interleaver.cpp - MIL-STD-188-110B body matrix interleaver
+interleaver.cpp - MIL-STD-188-110B matrix interleaver + high-rate interleaver
 ================================================================================
 
 WHAT THIS FILE IS
 -----------------
 Reorders coded bits so a channel FADE (which corrupts a contiguous run of received
 symbols) becomes SCATTERED coded-bit errors after unscrambling - which convolutional
-codes tolerate, unlike long bursts. Transmit INTERLEAVES; receive DEINTERLEAVES. The
-soft variants move LLRs in both directions (to the decoder in encoder order, and back
-in channel order); they only reorder the LLRs and never rescale them.
-In this repository body_interleave is implemented; the deinterleavers and the soft
-variants are declared in the header, and their bodies arrive with the receiver series.
+codes tolerate, unlike long bursts. Transmit INTERLEAVES; receive DEINTERLEAVES; the
+turbo loop uses the soft variants both directions. The soft variants move the
+demapper's LLRs to the SISO decoder (encoder order) and the decoder's a-priori back
+to the demapper (channel order); they only reorder the LLRs and never rescale them,
+so the demapper's effective-variance calibration and the SISO log_map lever (turbo
+reference: modem/m110a/turbo-equalizer-and-burst-decoder-explainer.md) are unaffected here.
 
   INPUT  : a bit or soft-LLR vector + an InterleaverSpec (matrix dims / increments).
   OUTPUT : the permuted vector (interleave) or its inverse (deinterleave).
@@ -27,6 +28,11 @@ load_row_increment; FETCH (transmit gather) reads across rows offsetting columns
 fetch_column_decrement. The staggered read is what spreads a burst.
   interleave   = scatter by load,  gather by fetch
   deinterleave = scatter by fetch, gather by load   (EXACT inverse; soft path too)
+
+THE HIGH-RATE INTERLEAVER
+-------------------------
+A multiplicative permutation addr = index*increment mod size, valid iff
+gcd(increment, size) = 1 (a bijection around the ring).
 
 WORKED EXAMPLE / DEEP DIVE
 --------------------------
@@ -125,6 +131,146 @@ Status body_interleave(BitSpan input, MutableBitSpan scratch, MutableBitSpan out
         return {StatusCode::invalid_argument, "body interleaver buffers do not match matrix"};
     }
 
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_load_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        scratch[address.value()] = input[index];
+    }
+
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_fetch_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        output[index] = scratch[address.value()];
+    }
+
+    return Status::success();
+}
+
+Status body_deinterleave(BitSpan input, MutableBitSpan scratch, MutableBitSpan output, const InterleaverSpec& spec) noexcept
+{
+    if (spec.bypass)
+    {
+        return body_interleave(input, scratch, output, spec);
+    }
+
+    if (input.size() != spec.size_bits || scratch.size() < spec.size_bits || output.size() < spec.size_bits)
+    {
+        return {StatusCode::invalid_argument, "body deinterleaver buffers do not match matrix"};
+    }
+
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_fetch_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        scratch[address.value()] = input[index];
+    }
+
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_load_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        output[index] = scratch[address.value()];
+    }
+
+    return Status::success();
+}
+
+Status body_deinterleave_soft(std::span<const float> input, std::span<float> scratch, std::span<float> output, const InterleaverSpec& spec) noexcept
+{
+    if (spec.bypass)
+    {
+        if (output.size() < input.size())
+        {
+            return {StatusCode::buffer_too_small, "soft body output too small"};
+        }
+
+        for (std::size_t index = 0U; index < input.size(); ++index)
+        {
+            output[index] = input[index];
+        }
+
+        return Status::success();
+    }
+
+    if (input.size() != spec.size_bits || scratch.size() < spec.size_bits || output.size() < spec.size_bits)
+    {
+        return {StatusCode::invalid_argument, "soft body deinterleaver buffers do not match matrix"};
+    }
+
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_fetch_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        scratch[address.value()] = input[index];
+    }
+
+    for (std::size_t index = 0U; index < input.size(); ++index)
+    {
+        const auto address = body_load_address(index, spec);
+
+        if (!address)
+        {
+            return address.error();
+        }
+
+        output[index] = scratch[address.value()];
+    }
+
+    return Status::success();
+}
+
+Status body_interleave_soft(std::span<const float> input, std::span<float> scratch, std::span<float> output, const InterleaverSpec& spec) noexcept
+{
+    if (spec.bypass)
+    {
+        if (output.size() < input.size())
+        {
+            return {StatusCode::buffer_too_small, "soft body output too small"};
+        }
+
+        for (std::size_t index = 0U; index < input.size(); ++index)
+        {
+            output[index] = input[index];
+        }
+
+        return Status::success();
+    }
+
+    if (input.size() != spec.size_bits || scratch.size() < spec.size_bits || output.size() < spec.size_bits)
+    {
+        return {StatusCode::invalid_argument, "soft body interleaver buffers do not match matrix"};
+    }
+
+    // The transmit walk: load addresses scatter the input into the matrix,
+    // fetch addresses gather it out - exactly what body_deinterleave_soft
+    // undoes, so the pair round-trips every value untouched.
     for (std::size_t index = 0U; index < input.size(); ++index)
     {
         const auto address = body_load_address(index, spec);

@@ -247,6 +247,28 @@ template <Integer I> [[nodiscard]] constexpr Real approx_real(I n) noexcept
     return static_cast<Real>(n);
 }
 
+// The way back from a double island (a designed coefficient, a bound): rounded to the
+// nearest Real once, on purpose, at the boundary. Lossy by design, like approx_real.
+[[nodiscard]] constexpr Real to_real(double v) noexcept
+{
+    return static_cast<Real>(v);
+}
+
+// The double island of the host-only estimators that follow a float64 prototype (the CW
+// canceller): exact for every count and sample index below 2^53, checked like as_real.
+template <Integer I> [[nodiscard]] constexpr double as_double(I n) noexcept
+{
+    if constexpr (std::numeric_limits<I>::digits > std::numeric_limits<double>::digits)
+    {
+        constexpr std::uintmax_t limit = std::uintmax_t{1} << std::numeric_limits<double>::digits;
+        if (std::cmp_greater(n, limit) || (std::is_signed_v<I> && std::cmp_less(n, -static_cast<std::intmax_t>(limit))))
+        {
+            convert_detail::violated("as_double: not exactly representable");
+        }
+    }
+    return static_cast<double>(n);
+}
+
 template <std::floating_point R, std::unsigned_integral N> [[nodiscard]] constexpr R mean(R sum, N count, R if_empty = R{}) noexcept
 {
     return count == 0U ? if_empty : sum / as_real(count);

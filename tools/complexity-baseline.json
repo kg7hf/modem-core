@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "lizard": "1.24.0",
+  "threshold": 25,
+  "deferred": [
+    {
+      "path": "modem/common/fec/siso_decoder.cpp",
+      "signature": "modem::common::siso_decode_rate_half( std :: span<const float> channel_llr , std :: span<const float> apriori_coded , std :: span<float> extrinsic_coded , MutableBitSpan decoded , std :: span<float> info_llr , std :: span<float> alpha_scratch , std :: uint8_t initial_state , bool terminate_zero , bool use_log_map)",
+      "max_ccn": 27
+    },
+    {
+      "path": "modem/m110a/body_receive_stream.cpp",
+      "signature": "modem::m110a::BodyReceiveStream::attempt_capture_relock()",
+      "max_ccn": 39
+    },
+    {
+      "path": "modem/m110a/body_receive_stream.cpp",
+      "signature": "modem::m110a::BodyReceiveStream::attempt_capture_relock_75()",
+      "max_ccn": 37
+    },
+    {
+      "path": "modem/m110a/probe_relock.cpp",
+      "signature": "modem::m110a::search_body_probes( ProbeSampleView half_symbols , std :: uint64_t first_body_symbol , const BodyBlockPlan & plan , std :: size_t frame_index , int minimum_shift_half_symbols , int maximum_shift_half_symbols , float carrier_frequency_radians_per_symbol , std :: optional<int> preferred_shift_half_symbols)",
+      "max_ccn": 39
+    },
+    {
+      "path": "modem/m110a/probe_relock.cpp",
+      "signature": "modem::m110a::search_75_groups( ProbeSampleView half_symbols , std :: uint64_t first_body_symbol , const BodyBlockPlan & plan , std :: size_t group_index , int minimum_shift_half_symbols , int maximum_shift_half_symbols , float carrier_frequency_radians_per_symbol , std :: optional<int> preferred_shift_half_symbols)",
+      "max_ccn": 35
+    },
+    {
+      "path": "modem/m110a/receiver.cpp",
+      "signature": "modem::m110a::BodyAdaptiveReceiver::seed_cir_state( IQSampleSpan received_samples , std :: size_t samples_per_symbol , BitSpan expected_tribits , bool commit_live_state)",
+      "max_ccn": 26
+    },
+    {
+      "path": "modem/m110a/receiver.cpp",
+      "signature": "modem::m110a::BodyAdaptiveReceiver::equalize_block_mlse( IQSampleSpan received_half_symbols , const BodyBlockPlan & plan , BitSpan reference_tribits , MutableIQSampleSpan equalized_symbols)",
+      "max_ccn": 49
+    },
+    {
+      "path": "modem/m110a/serial_burst_decode.cpp",
+      "signature": "modem::m110a::decode_attempt( IQSampleSpan symbols , IQSampleSpan half_symbols , const BodyAcquisition & acquired , const BodyBlockPlan & plan , const SerialBurstDecodeOptions & options , std :: size_t shift , int forced_geometry , SerialBurstDecodeScratch & scratch)",
+      "max_ccn": 28
+    },
+    {
+      "path": "modem/m110a/serial_burst_decode.cpp",
+      "signature": "modem::m110a::decode_serial_burst( SampleSpan audio , const SerialBurstDecodeOptions & options)",
+      "max_ccn": 52
+    },
+    {
+      "path": "modem/m110a/turbo_equalizer.cpp",
+      "signature": "modem::m110a::TurboEqualizer::configure( const BodyAdaptiveReceiver :: CirChannelSeed & seed , std :: size_t feedforward_taps , std :: size_t cursor , const BodyBlockPlan & plan , std :: size_t blocks , const TurboEqualizerWorkspace & workspace)",
+      "max_ccn": 28
+    },
+    {
+      "path": "modem/m110a/turbo_equalizer.cpp",
+      "signature": "modem::m110a::TurboEqualizer::solve_anchor( std :: size_t block , std :: size_t frame , std :: size_t iteration , float theta_start , float frequency , bool hold_noise , bool weighted_rows)",
+      "max_ccn": 80
+    },
+    {
+      "path": "modem/m110a/turbo_equalizer.cpp",
+      "signature": "modem::m110a::TurboEqualizer::equalize_symbol( std :: size_t block , std :: size_t frame , std :: size_t block_symbol , const TurboAnchor & previous , const TurboAnchor & current , MutableIQSampleSpan equalized)",
+      "max_ccn": 33
+    },
+    {
+      "path": "modem/m110a/turbo_equalizer.cpp",
+      "signature": "modem::m110a::TurboEqualizer::run( IQSampleSpan half_symbols , std :: size_t first_body_symbol , BitSpan preamble_tail_tribits , std :: size_t block_count , const TurboEqualizerOptions & options , MutableBitSpan decoded , MutableIQSampleSpan equalized , TurboEqualizerResult & result)",
+      "max_ccn": 52
+    }
+  ]
+}

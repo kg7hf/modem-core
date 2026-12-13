@@ -17,28 +17,32 @@
 // =============================================================================
 // Measure the T/2 channel impulse response from probes by regularized least squares
 // (two polyphase problems), then SOLVE the finite-length MMSE-DFE from it - the
-// data-symbol filter is computed, not adapted: a short probe can pin down the
-// channel's few taps where it cannot train the equalizer's many.
+// data-symbol filter is computed, not adapted (stronger than gradient adaptation on
+// fast-fading dispersive HF: a short probe overdetermines the channel but not the
+// equalizer). cir_cholesky_solve / make_cir_layout / cir_tap_index are also the
+// numerical core of turbo_equalizer's per-symbol LMMSE solve.
 //
-// Build gating: the solvers in this file compile in EVERY target, but the engine
-// that calls them - the receiver's runtime-selectable cir_mmse (model-based) body
-// equalizer - is host-only, gated by the
+// Build gating: the solvers in this file compile in EVERY target, but the engines
+// that call them - the receiver's runtime-selectable cir_mmse (model-based) body
+// equalizer and the whole-burst turbo engine - are host-only, gated by the
 // M110_BODY_RECEIVER_CIR_ENGINE build option (default ON for the native/host
 // target, OFF for embedded targets, which omit the ~14 KiB workspace). See
-// receiver.hpp. On an embedded build these helpers are therefore reachable only
-// through code that is itself compiled out.
+// core/CMakeLists.txt and core/receiver.hpp. On an embedded build these helpers
+// are therefore reachable only through code that is itself compiled out.
 //
 // Teaching walkthrough: modem/m110a/receiver-core-equalizer-explainer.md
+// Turbo engine (the whole-burst caller, its per-frame anchor noise scalar, and the
+// opt-in tuning levers): modem/m110a/turbo-equalizer-and-burst-decoder-explainer.md.
 // The detailed design rationale continues in the block comment below.
 // =============================================================================
 
 namespace modem::common
 {
 
-// Channel-estimate equalization. A 20-symbol probe is short for training a
-// 46-tap equalizer, but long enough, with the frame's decisions and the
-// previous estimate to help, for the channel's 10 to 16 taps per half-symbol
-// phase. These helpers estimate the
+// Channel-estimate equalization. The probe-trained
+// gradient DFE fails on fast-fading dispersive channels for a structural
+// reason: a 20-symbol probe cannot converge a 46-tap equalizer, but it
+// overdetermines the ~13-tap T-spaced channel. These helpers estimate the
 // composite T/2 channel impulse response from known symbols by regularized
 // least squares (split into two independent T-spaced polyphase problems)
 // and compute the finite-length MMSE decision-feedback equalizer from the
@@ -70,21 +74,25 @@ template <std::size_t TapsPerPolyphase, std::size_t Rows> struct CirPolyphasePro
     std::size_t taps{};
 };
 
-// The geometry the receiver solves.
+// The Rev B geometry (unchanged type, unchanged solver below).
 using CirPolyphaseProblem = CirPolyphaseProblemT<cir_polyphase_taps, cir_maximum_rows>;
 
 // Scratch for the Hermitian solves (the largest is Nf x Nf complex).
-struct CirSolveScratch
+template <std::size_t Capacity> struct CirSolveScratchT
 {
-    std::array<IQSample, cir_maximum_taps * cir_maximum_taps> matrix{};
-    std::array<IQSample, cir_maximum_taps> vector{};
+    static_assert(Capacity > 0U);
+    std::array<IQSample, Capacity * Capacity> matrix{};
+    std::array<IQSample, Capacity> vector{};
 };
+
+using CirSolveScratch = CirSolveScratchT<cir_maximum_taps>;
+static_assert(sizeof(CirSolveScratch) == (cir_maximum_taps * cir_maximum_taps + cir_maximum_taps) * sizeof(IQSample));
 
 // Polyphase lag layout for a feedforward geometry: CIR support
 // [-precursor, postcursor] around the cursor sample, split into the two
 // T-spaced sub-channels. Shared by the receiver's preamble channel-fit
-// search and the cir_mmse block walk, so both index one T/2 CIR the same way
-// (integer arithmetic only).
+// search, the cir_mmse block walk and the turbo engine so all
+// three index one T/2 CIR the same way (integer arithmetic only).
 struct CirLayout
 {
     std::ptrdiff_t even_first_lag{};
@@ -95,22 +103,26 @@ struct CirLayout
     std::size_t postcursor{};
     std::size_t support{};
 
-    // The even sub-channel's advance in T/2 taps: half the precursor.
+    // The even sub-channel's advance in T/2 taps: half the precursor. Named so the
+    // psp_channel and frame_sequence_detector walks share the one derivation instead
+    // of repeating precursor / 2U.
     [[nodiscard]] constexpr std::size_t even_advance() const noexcept { return precursor / 2U; }
 };
 
 [[nodiscard]] CirLayout make_cir_layout(std::size_t feedforward_taps, std::size_t precursor) noexcept;
 
-// Shared CIR-fit scalars, so every site that fits a CIR uses one derivation
-// instead of repeating the formula with a hand cast of the support.
+// WP-shared CIR-fit scalars, so the six-plus receiver/turbo/frame-equalizer sites share
+// one derivation each instead of repeating the formula with a hand cast of the support.
 //
 // Residual degrees of freedom: rows minus the (exact) support count, floored at 6 so the
 // noise estimate never divides by a tiny or negative number. retention defaults to 1 (the
 // shipped sites); a caller that retains only part of the support scales it. Byte-exact with
 // the shipped `std::max(rows - static_cast<float>(support), 6.0F)` at retention 1.
+inline constexpr float cir_minimum_residual_dof = 6.0F;
+
 [[nodiscard]] constexpr float cir_residual_dof(float rows, std::size_t support, float retention = 1.0F) noexcept
 {
-    return std::max(rows - as_real(support) * retention, 6.0F);
+    return std::max(rows - as_real(support) * retention, cir_minimum_residual_dof);
 }
 
 // Noise inflation from finite support: 1 + support / denominator. The denominator is the
@@ -130,15 +142,21 @@ struct CirLayout
 // overwrites rhs. Returns a not-positive-definite Status when a pivot collapses
 // (not above pivot_floor), so the caller can raise its diagonal jitter and rebuild;
 // Status, not a bare bool, so a failed solve rides the same error channel as the
-// rest of the library. The polyphase and MMSE-DFE solvers below keep their own
-// private call path.
+// rest of the library. Exposed for the turbo engine's per-symbol LMMSE solve; the
+// polyphase and MMSE-DFE solvers above keep their private call path.
 [[nodiscard]] Status cir_cholesky_solve(std::span<IQSample> matrix, std::span<IQSample> rhs, std::size_t dimension, float pivot_floor) noexcept;
 
 // Weighted ridge solve of one polyphase problem:
 //   minimize sum_s w_s |x_s - r_s^T g|^2 + lambda |g - prior|^2 + epsilon |g|^2
 // Writes the solved taps and the post-solve weighted residual energy.
+// diagonal_augment (optional; empty = unchanged): a non-negative term added to
+// each normal-matrix diagonal entry, one per tap. The turbo engine's
+// errors-in-variables channel estimate passes the accumulated soft-regressor
+// covariance sum_s w_s v_{s,i} here, so the normal matrix becomes the correct
+// expected form E[X^H X] = E[X]^H E[X] + Cov rather than E[X]^H E[X] on the soft
+// means alone (which attenuates taps estimated from uncertain symbols).
 [[nodiscard]] Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, float epsilon, std::span<const IQSample> prior, CirSolveScratch& scratch, std::span<IQSample> taps,
-                                         float& residual_energy) noexcept;
+                                         float& residual_energy, std::span<const float> diagonal_augment = {}) noexcept;
 
 // Equalizer geometry plus channel support for the MMSE computation.
 struct CirMmseGeometry
@@ -161,9 +179,19 @@ struct CirMmseGeometry
 // with 25% excess bandwidth roughly a third of the T/2 band carries no
 // signal or modeled noise, so the matrix is structurally near-singular.
 // noise_variance_effective is supplied by the caller (its N0 term scales the
-// coloured-noise covariance and therefore the MMSE/zero-forcing balance).
-[[nodiscard]] Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& geometry, float noise_variance_effective, CirSolveScratch& scratch, std::span<IQSample> feedforward,
-                                        std::span<IQSample> feedback) noexcept;
+// coloured-noise covariance and therefore the MMSE/zero-forcing balance). In the
+// turbo path this per-frame anchor noise scalar is seeded from the preamble and,
+// optionally, tracked upward from the per-frame probe residual when the default-off
+// probe_noise_tracking lever is enabled - see the turbo reference linked at the top
+// (this and the other tuning levers do NOT change the shipped decode;
+// their defaults preserve existing receiver behavior).
+
+// This package compiles the 32-tap solver used by M110A.
+// Storage remains caller-owned and fixed at compile time. Channel support is
+// bounded by twice the feedforward capacity, as in the original 32-tap solver.
+template <std::size_t Capacity>
+[[nodiscard]] Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& geometry, float noise_variance_effective, CirSolveScratchT<Capacity>& scratch,
+                                        std::span<IQSample> feedforward, std::span<IQSample> feedback) noexcept;
 
 // Raised-cosine autocorrelation (RRC * RRC, rolloff 0.25) at a half-symbol
 // lag; zero at every nonzero even lag (Nyquist), which is why each

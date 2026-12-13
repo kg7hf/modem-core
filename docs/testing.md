@@ -30,7 +30,7 @@ All `-D` arguments must precede `-P`.
 | --- | --- | --- |
 | `quick` (default) | Registered unit/golden tests, excluding long/report labels; includes package-validation negative tests | None |
 | `article` | `first-path` recording tests (Parts 5 and 6) and their demos | Exact committed release pack, if absent |
-| `full` | All registered public tests, including long/report and recording cases | Exact committed release pack, if absent |
+| `full` | All registered public tests, including M110A CW references and long/report and recording cases | Exact article and CW release packs, if absent |
 
 `full` describes this public revision's suite. It is not the private compliance
 battery, a hardware test or a standards-conformance verdict. A quick pass does
@@ -66,7 +66,8 @@ docker run --rm --cpus=2 --memory=4g --mount "type=bind,source=$($PWD.Path),targ
 docker run --rm --cpus=2 --memory=4g --mount "type=bind,source=$($PWD.Path),target=/src" modem-core-dev -DSUITE=article -P tools/test.cmake
 ```
 
-Use `-DSUITE=full` for the full public suite, or add `-DCXX=clang++-19` with a
+Use `-DSUITE=full` for the full public suite (an optional local CW pack mount is
+described in [M110A testing](m110a/testing.md)), or add `-DCXX=clang++-19` with a
 distinct `-DBUILD_DIR=build/docker-clang`. Never reuse a native Windows CMake
 build directory in Linux Docker: give one environment a distinct BUILD_DIR.
 The limits above are a starting budget; increase memory for larger future suites.
@@ -120,3 +121,6 @@ in private development. If private testing requires a public fix, update the PR
 and rerun affected checks. Later private-to-public releases must preserve accepted
 public changes; do not replace public main with an older private snapshot.
 Hardware evidence qualifies the tested integration, not every future revision.
+
+See [M110A testing and reference data](m110a/testing.md) for the complete receiver
+test selection, CW pack verification and public regeneration tools.

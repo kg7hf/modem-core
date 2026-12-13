@@ -3,7 +3,7 @@
 
 /*
 ================================================================================
-synchronization.cpp - body preamble acquisition
+synchronization.cpp - body preamble acquisition and delay-spread estimation
 ================================================================================
 
 WHAT THIS FILE IS
@@ -11,11 +11,15 @@ WHAT THIS FILE IS
 The front door of the MIL-STD-188-110B serial-tone body receiver. Before any
 payload bit can be decoded, this file answers, from complex baseband samples
 alone: is a burst present, where does it start, what is its carrier
-frequency/phase, what mode/rate is it, and where does the data body begin.
+frequency/phase, what mode/rate is it, and where does the data body begin. It
+also measures the channel delay spread (so the caller can pick the equalizer
+geometry). The demodulation loops (matched filter, symbol timing, carrier PLL)
+are in modem/common/dsp/timing_recovery.
 
   INPUT  : complex baseband at the SYMBOL RATE (one complex value per
-           2400-baud symbol), from the audio front end.
-  OUTPUT : a BodyAcquisition (start, frequency, phase, mode, first_body_symbol).
+           2400-baud symbol).
+  OUTPUT : a BodyAcquisition (start, frequency, phase, mode, first_body_symbol,
+           anchor diagnostics); a delay-spread symbol count.
   DEPENDS: body_waveform.hpp (preamble structure, body_channel_symbol_tribit,
            designator/countdown decode), scrambler.hpp (SyncRandomizer),
            demapper.hpp (psk8_symbol).
@@ -29,28 +33,23 @@ segments. The first 288 chips of each segment are a fixed acquisition prefix.
 This file correlates the incoming samples against that known prefix to find the
 burst, estimates the carrier offset differentially, decodes the D1/D2 mode
 designators and the C1/C2/C3 countdown, and back-computes where the body starts.
-It groups the segments that agree, anchors on the earliest path of the burst
-(on a multipath channel each path forms a group of its own), and lets every
-segment vote on the mode and the boundary, so one low-SNR mis-decode cannot
-mis-frame training.
+On multipath it re-anchors to the earliest (direct) path so later paths become
+usable postcursor energy, and it majority-votes the mode/boundary across every
+segment so one low-SNR mis-decode cannot mis-frame training.
 
 5th-GRADE VERSION
 -----------------
 A friend always sings the same jingle before a secret message. Listen for the
 jingle; when you hear it clearly you learn it is starting, how high their voice
 is (carrier frequency), which code they are using (mode), and a countdown to the
-real words. In a room with an echo you hear the jingle twice; listen to the
-first one.
+real words. Also decide whether you are hearing the true voice or a wall-echo,
+and measure how echoey the room is so you bring the right-sized cleanup tool.
 
 WORKED EXAMPLE / DEEP DIVE
 --------------------------
-The full step-by-step walkthrough - with the demo's own numbers, equations,
+The full step-by-step "long division" walkthrough - with toy numbers, equations,
 fading-failure modes, and debugging signals - lives in the standalone explainer:
     modem/m110a/synchronization-and-acquisition-explainer.md
-Explained in the article series, Part 4 (acquisition: finding the burst),
-Part 5 (the first path) and Part 6 (the equalizer: the delay spread); their unit
-tests are tests/acquisition_tests.cpp, tests/first_path_tests.cpp and
-tests/delay_spread_tests.cpp.
 
 HIGH-LEVEL PASS THROUGH THIS FILE
 ---------------------------------
@@ -59,12 +58,18 @@ HIGH-LEVEL PASS THROUGH THIS FILE
  3. body_prefix_correlation()                segmented NONCOHERENT match score.
  4. decode_channel_symbol()                  8-code + echo-combining symbol decode.
  5. characterize_body_candidate()            D1/D2 + countdown -> body boundary.
- 6. acquire_body_preamble()                  scan -> consensus -> earliest-path
+ 6. refine_body_designator()                 (streaming scan only) an invalid read
+                                             retried once at the prefix's best
+                                             sampling phase.
+ 7. acquire_body_preamble()                  scan -> consensus -> earliest-path
                                              re-anchor -> vote -> precursor walk
                                              -> vote, one named function a step.
- 7. estimate_body_preamble_delay_spread()    how far behind the anchor the
-                                             channel reaches -> the equalizer's
-                                             window (Part 6).
+ 8. estimate_body_preamble_delay_spread()    whole-symbol multipath spread.
+
+Governed-evidence note: the long comments on acquire_body_preamble()'s step
+functions cite measured before/after BER for specific seeds. They are the "why" behind
+every non-obvious choice; do not simplify them away without re-running the cited
+campaigns.
 ================================================================================
 */
 
@@ -92,6 +97,7 @@ using ::modem::common::as_real;
 using ::modem::common::IQSample;
 using ::modem::common::IQSampleSpan;
 using ::modem::common::low_bits;
+using ::modem::common::MutableIQSampleSpan;
 using ::modem::common::pi;
 using ::modem::common::Result;
 using ::modem::common::rmath;
@@ -416,6 +422,153 @@ BodyAcquisition characterize_body_candidate(IQSampleSpan input, BodyAcquisition 
     return candidate;
 }
 
+// -----------------------------------------------------------------------------
+// BodyCandidateHalfWindow::interpolate  (a candidate window at a fractional sampling phase)
+// -----------------------------------------------------------------------------
+// 50K view: Rebuild a candidate's symbol-rate window at a sampling instant up to half a
+//   symbol either side of the one the front end held, from the T/2 samples the stream
+//   retains, so refine_body_designator can read the same segment at another phase. It
+//   returns false, before reading anything, when the window needs a sample the ring no
+//   longer holds, one from before the last front-end reset, or one not yet written.
+// Detailed view: offset is in 48 kHz samples, -10 to 9. The T/2 samples are 10 samples
+//   apart (20 samples per 2400-baud symbol), so the range covers one symbol period in
+//   steps of T/20. Output symbol k interpolates linearly between half index lower + 2k
+//   and the half sample after it, the later one weighted offset / 10. For offset >= 0,
+//   lower is first_half (the candidate's own sample); for a negative offset lower is the
+//   half sample before it and the weight is offset / 10 + 1, so -3 lands 3 samples early
+//   and -10 is that earlier half sample itself. Indices are absolute half-symbol indices
+//   and the slot is index % ring.size(). It returns false for a negative offset at half
+//   index 0, for lower before retained_first_half (overwritten, or before the front-end
+//   epoch), at or past written_half, or more than ring.size() behind it, and when the
+//   last point's later neighbor is not yet written: that neighbor is read even at weight
+//   zero, so n output points need 2n half samples from lower on.
+// 5th-grade view: The recorder kept two snapshots per beat. To hear the song a little
+//   earlier or later than where it was sampled, blend each pair of neighboring snapshots;
+//   if a snapshot it needs was already erased, say so instead of guessing.
+// -----------------------------------------------------------------------------
+bool BodyCandidateHalfWindow::interpolate(MutableIQSampleSpan output, int offset) const noexcept
+{
+    constexpr int half_samples = 10;
+    if (ring.empty() || output.empty() || offset < -half_samples || offset >= half_samples || (offset < 0 && first_half == 0U))
+    {
+        return false;
+    }
+    const auto lower = offset < 0 ? first_half - 1U : first_half;
+    if (lower < retained_first_half || lower >= written_half || written_half - lower > ring.size())
+    {
+        return false;
+    }
+    // A neighbor beyond the last on-time point is needed, even for zero weight.
+    if (output.size() > (written_half - lower) / 2U)
+    {
+        return false;
+    }
+    const auto fraction = as_real(offset) / as_real(half_samples) + (offset < 0 ? 1.0F : 0.0F);
+    for (std::size_t index = 0U; index < output.size(); ++index)
+    {
+        const auto raw = lower + 2U * index;
+        const auto left = ring[::modem::common::narrow<std::size_t>(raw % ring.size())];
+        const auto right = ring[::modem::common::narrow<std::size_t>((raw + 1U) % ring.size())];
+        output[index] = left + fraction * (right - left);
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// refine_body_designator  (an invalid designator read retried at the prefix peak)
+// -----------------------------------------------------------------------------
+// 50K view: The streaming scan characterizes a candidate at whatever fractional sampling
+//   phase the front end's timing loop held when the segment arrived, and at the noise floor
+//   that phase can flip a countdown symbol. On an on-air burst at about -1 dB S/N the same
+//   recorded segment, replayed with pre-rolls one second apart, detected at prefix
+//   correlation 0.42 and 0.447 with the front end's fractional phase about 0.135 T apart;
+//   the read 3 samples late of the prefix correlation peak decoded C2 as 2 and was rejected
+//   as invalid, and forcing the other read's frequency did not rescue it.
+//   A candidate whose prefix detected but whose characterization came back invalid gets one
+//   more read here, at the phase where the prefix correlates best. Every other candidate is
+//   returned unchanged, so a valid read stays bit-exact.
+// Detailed view: It runs only for recognition invalid, coarse correlation at or above
+//   minimum_correlation, a scratch of at least 495 symbols (a 480-symbol segment plus
+//   decode_channel_symbol's 15-symbol echo lookahead) and a 288-symbol reference; anything
+//   else returns coarse. For each offset -10..9 except 0 (offset 0 is the coarse read) it
+//   interpolates the window (BodyCandidateHalfWindow::interpolate; an offset the retained
+//   history cannot serve is skipped), re-estimates the prefix frequency there and scores
+//   the prefix correlation. The offset with the highest correlation that beats the coarse
+//   one inside the frequency gate is selected: the prefix chooses the offset, so the search
+//   never looks for an offset whose designator happens to decode. With no such offset,
+//   coarse is returned. Otherwise the window is rebuilt at that offset and characterized
+//   once with the frequency and phase measured there; a read that is still not valid
+//   returns coarse. A valid read keeps its recognition, countdown and body boundary and
+//   takes back the coarse frequency, phase and correlation, so training still runs on the
+//   coarse sampling grid and T/2 half, and the boundary stays on the integer symbol grid.
+//   Measured on synthetic windows (a real prefix plus complex Gaussian noise at twice its
+//   power, -3 dB, with a random designator that was not sent): about 0.4 % of the
+//   qualifying windows that first read invalid become valid here; on noise alone no window
+//   qualifies (tests/acquisition_tests.cpp, the fine_phase_rate case).
+// 5th-grade view: If the countdown came out as nonsense although the jingle was clearly
+//   there, slide a hair earlier or later to the spot where the jingle sounds clearest and
+//   read the countdown once more; keep the new reading only if it makes sense.
+// -----------------------------------------------------------------------------
+BodyAcquisition refine_body_designator(const BodyCandidateHalfWindow& window, BodyAcquisition coarse, const BodyAcquisitionConfig& config, IQSampleSpan reference, MutableIQSampleSpan scratch) noexcept
+{
+    constexpr auto window_symbols = body_preamble_segment_symbols + 15U;
+    if (coarse.recognition.state != BodyDesignatorState::invalid || coarse.normalized_correlation < config.minimum_correlation || scratch.size() < window_symbols ||
+        reference.size() != body_preamble_acquisition_prefix_symbols)
+    {
+        return coarse;
+    }
+    scratch = scratch.first(window_symbols);
+    auto best = coarse;
+    int best_offset = 0;
+    for (int offset = -10; offset < 10; ++offset)
+    {
+        if (offset == 0 || !window.interpolate(scratch, offset))
+        {
+            continue;
+        }
+        const auto frequency = estimate_body_prefix_frequency_radians(scratch, 0U, reference);
+        const auto hz = frequency * config.symbol_rate_hz / two_pi;
+        float phase{};
+        const auto correlation = body_prefix_correlation(scratch, 0U, reference, frequency, phase);
+        if (std::fabs(hz) <= config.maximum_frequency_offset_hz && correlation > best.normalized_correlation)
+        {
+            best.frequency_offset_hz = hz;
+            best.carrier_phase_radians = phase;
+            best.normalized_correlation = correlation;
+            best_offset = offset;
+        }
+    }
+    // The search left the last offset's window in the scratch: rebuild the chosen one.
+    if (best_offset == 0 || !window.interpolate(scratch, best_offset))
+    {
+        return coarse;
+    }
+    best = characterize_body_candidate(scratch, best, config);
+    if (!body_candidate_is_valid(best))
+    {
+        return coarse;
+    }
+    // Only the recognition/boundary transfers to the coarse-grid training path.
+    best.frequency_offset_hz = coarse.frequency_offset_hz;
+    best.carrier_phase_radians = coarse.carrier_phase_radians;
+    best.normalized_correlation = coarse.normalized_correlation;
+    return best;
+}
+
+// -----------------------------------------------------------------------------
+// body_candidate_is_valid  (does a characterized candidate describe a burst?)
+// -----------------------------------------------------------------------------
+// 50K view: The last gate on a candidate: a supported mode, a countdown its preamble can
+//   carry, and a body boundary at least one segment past the detected segment.
+// Detailed view: False unless recognition is supported. The countdown must be below the
+//   mode's preamble segment count (24 for long interleave, 3 otherwise), and
+//   first_body_symbol must be at least detected_segment_symbol + 480.
+//   characterize_body_candidate sets the boundary, (countdown + 1) * 480 symbols past the
+//   segment, only for a countdown in range, so the second test also fails a candidate
+//   whose boundary was never set.
+// 5th-grade view: A sanity check: does the countdown fit the song, and does the message
+//   start after the jingle?
+// -----------------------------------------------------------------------------
 bool body_candidate_is_valid(const BodyAcquisition& candidate) noexcept
 {
     if (candidate.recognition.state != BodyDesignatorState::supported)
@@ -441,7 +594,8 @@ bool body_candidate_is_valid(const BodyAcquisition& candidate) noexcept
 //   5. anchor_to_precursor_path  (anchor) an earlier path the scan never saw.
 //   6. vote_mode_and_boundary    again, on the new anchor's segments.
 // Steps 3 to 6 run with anchor_earliest_path, the default; without it the scan
-// returns the strongest group as it stands (the acquisition Part 4 published).
+// returns the strongest group as it stands (exactly the acquisition from before
+// earliest-path anchoring).
 // -----------------------------------------------------------------------------
 
 // What a group keeps of its representative, the member with the best correlation: what the
@@ -631,18 +785,33 @@ static std::size_t earliest_path_group(const ConsensusScan& scan, std::size_t ch
     return earliest_group;
 }
 
-// Steps 4 and 6: consensus over the whole preamble, mode AND body boundary.
-// The mode designators and the countdown come from one segment's decode at the
-// lowest SNR the standard allows; a single mis-decode (measured at 75L: a wrong
-// mode, or a countdown two segments off -> preamble training on a mis-framed
-// reference, residual ~1.0, whole payload lost) is invisible to a consensus
-// scan that covers only the first two or three segments, as a receiver's does
-// when it limits the starts it tests (maximum_start_symbol). Every later segment
-// carries the same designators and a consistent boundary, so decode them all
-// from the current anchor and let the majority rule; segments past the true
-// boundary decode as invalid and abstain. Run before the re-anchor (so the
-// re-anchor's mode test uses the majority mode, not a mis-decode) and again
-// after it (on the new anchor's segments).
+// -----------------------------------------------------------------------------
+// vote_mode_and_boundary  (steps 4 and 6: every preamble segment votes)
+// -----------------------------------------------------------------------------
+// 50K view: Consensus over the whole preamble, mode AND body boundary. The mode
+//   designators and the countdown come from one segment's decode at the lowest SNR the
+//   standard allows; a single mis-decode (measured at 75L: a wrong mode, or a countdown
+//   two segments off -> preamble training on a mis-framed reference, residual ~1.0,
+//   whole payload lost) is invisible to the consensus scan, which only covers the first
+//   two or three segments. Every later segment carries the same designators and a
+//   consistent boundary, so all of them are decoded from the current anchor and the
+//   majority rules. It runs before the precursor re-anchor (step 5), so the walk's mode
+//   test uses the majority mode rather than a mis-decode, and again after it, on the new
+//   anchor's segments.
+// Detailed view: Each segment start from current.detected_segment_symbol, in steps of
+//   480 while a whole segment of input remains, is correlated at current's frequency and
+//   characterized; a segment that is not valid (past the true boundary, or faded)
+//   abstains. Valid probes that describe the same transmission (body boundary and mode)
+//   share a bucket of votes, which keeps its highest-correlation probe; at most eight
+//   distinct boundaries are counted and a further one is dropped. The bucket with the
+//   most votes wins (on a tie, the one formed first). current is returned unchanged when
+//   no bucket formed, the winner has fewer than two votes, or the winner already agrees
+//   with current. Otherwise the result is the majority's probe (its mode, boundary,
+//   preamble start, phase and correlation) with current's frequency and anchor
+//   diagnostics.
+// 5th-grade view: Ask every jingle in the preamble which song is coming and when it
+//   starts, and go with what most of them say, as long as at least two agree.
+// -----------------------------------------------------------------------------
 static BodyAcquisition vote_mode_and_boundary(IQSampleSpan input, IQSampleSpan reference, const BodyAcquisition& current, const BodyAcquisitionConfig& config) noexcept
 {
     struct BoundaryVote
@@ -727,9 +896,12 @@ static BodyAcquisition vote_mode_and_boundary(IQSampleSpan input, IQSampleSpan r
 // sync-randomizer tribits at phases 17..31 for the last fifteen chips, since a
 // segment consumes a whole multiple of the 32-entry sync sequence) - and its
 // chips coincide with the prefix's own first block at several lags, which a
-// prefix-only model misses (it leaves the most at lag 14). Model the tail
-// exactly so the subtraction is honest: Lags - 1 chips of it, the last fifteen
-// for lags up to 15.
+// prefix-only model misses (measured: a false precursor at lag -14 on
+// direct-anchored seeds). The tail is modelled exactly, so the subtraction takes
+// off the sidelobe the main path casts and no other.
+// Lags - 1 chips of the tail are modelled: the last fifteen for lags up to 15,
+// the closing symbol's last 31 for the far table, so the near lags of
+// both tables are the same numbers.
 template <std::size_t Lags> static std::array<float, Lags> prefix_sidelobe_powers(IQSampleSpan reference, std::size_t maximum_lag) noexcept
 {
     static_assert(Lags >= 1U && Lags - 1U <= channel_symbol_chips, "the tail is at most the closing channel symbol");
@@ -778,6 +950,11 @@ std::array<float, 16U> body_precursor_sidelobe_powers(IQSampleSpan reference, st
     return prefix_sidelobe_powers<16U>(reference, maximum_lag);
 }
 
+std::array<float, body_precursor_far_sidelobe_lags> body_precursor_far_sidelobe_powers(IQSampleSpan reference) noexcept
+{
+    return prefix_sidelobe_powers<body_precursor_far_sidelobe_lags>(reference, body_precursor_far_sidelobe_lags - 1U);
+}
+
 struct PrecursorPeaks
 {
     std::array<std::size_t, 4U> lags{};
@@ -788,11 +965,12 @@ struct PrecursorPeaks
 // merely the lags above the threshold: the pulse-shaping tails put a -8 dB
 // sidelobe one symbol either side of a real path, which clears the 12.5 % floor
 // and, taken as "earlier", anchors one symbol off - every re-characterization
-// then fails the correlation floor and the burst keeps its echo anchor. Every
-// qualifying peak is tried in turn, because a marginal spurious peak far out
-// can clear the floor ahead of the genuine path (a stronger path's own
-// sidelobes, or a later path's, 23 - d symbols ahead of the anchor for a path
-// d symbols behind it), and the walk is the test that tells them apart.
+// then fails the correlation floor and the burst keeps its echo anchor
+// (measured on a 600L burst: path at lag 5 with 1.7x the anchored power,
+// sidelobe 0.16 at lag 6). Every qualifying peak is tried in turn, because a
+// marginal spurious peak far out can clear the floor ahead of the genuine path
+// (another 600L burst: lag 14 at 0.132 of the anchor with the real path at lag 5)
+// and the walk is the test that tells them apart.
 static PrecursorPeaks precursor_peaks(const std::array<float, 16U>& precursor_powers, std::size_t maximum_lag, std::size_t minimum_lag) noexcept
 {
     constexpr float significant_path_fraction = 0.125F;
@@ -889,7 +1067,7 @@ static bool walk_to_earlier_path(IQSampleSpan input, IQSampleSpan reference, std
     return false;
 }
 
-// Step 5: the consensus scan covers only the first few segments, and a direct
+// Step 5: the consensus scan only sees the first few segments, and a direct
 // path faded during exactly those segments leaves no group of its own even
 // though it carries half the burst energy. Search for an earlier path across
 // EVERY preamble segment from the winner's detected segment to its body
@@ -1034,12 +1212,13 @@ static constexpr std::size_t lag_table_size = 16U;
 // Each echo casts the same period-8 sidelobes the main path does, eight and
 // nine symbols behind it, and the main-path subtraction leaves them in the
 // profile: a strong echo at lag 5 reads again at lag 14 at a few percent of its
-// power, which a faded burst lifts over the significance fraction. The
-// largest-lag rule would take that sidelobe as a
+// power, which a faded burst lifts over the significance fraction ( gate
+// found twelve such cards). The largest-lag rule would take that sidelobe as a
 // path, so they are cancelled before the scan, the strongest echo first, with
 // the main path's arithmetic: every significant lag beyond the lobe gives up
 // (sidelobe[d] / sidelobe[0]) x its power from the lag d symbols behind it,
-// clamped at zero. At most one pass per lag, no allocation.
+// clamped at zero. The precursor profile removes a later path's sidelobes the
+// same way. At most one pass per lag, no allocation.
 static void cancel_echo_sidelobes(std::array<float, lag_table_size>& lag_powers, const std::array<float, lag_table_size>& sidelobe_powers, std::size_t maximum_delay_symbols,
                                   float significant_power) noexcept
 {
@@ -1171,9 +1350,12 @@ Result<std::size_t> estimate_body_preamble_delay_spread(IQSampleSpan symbol_rate
     // recovers it.
     const auto segment_limit = std::min(symbol_rate_input.size(), acquisition.first_body_symbol);
 
-    // The per-chip rotation std::polar(1, frequency_radians*index) depends only
-    // on the symbol index, not on the lag or segment, so it is the same in every
-    // (lag, segment) pass below: compute the conjugated, derotated reference once.
+    // The per-chip rotation std::polar(1, frequency_radians*index)
+    // depends only on the symbol index, not on the lag or segment, so it is
+    // identical across every (lag, segment) pass below. Precompute the conjugated,
+    // derotated reference once and reuse it: this removes the ~48x recomputation of
+    // std::polar (13,824 -> prefix_symbols calls) with byte-identical arithmetic
+    // (rotated_reference[index] == conj(reference[index] * rotation) exactly).
     std::array<IQSample, prefix_symbols> rotated_reference{};
 
     for (std::size_t index = 0U; index < prefix_symbols; ++index)

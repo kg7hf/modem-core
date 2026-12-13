@@ -12,68 +12,77 @@
 #include <span>
 
 // =============================================================================
-// synchronization.hpp - acquisition
+// synchronization.hpp - acquisition and delay-spread estimation
 // =============================================================================
 // This header declares the receiver's FRONT DOOR: the primitives that locate a
 // MIL-STD-188-110B body burst in symbol-rate complex baseband and hand the rest
-// of the receiver a locked reference: BodyAcquisitionConfig / BodyAcquisition
-// (with the earliest-path anchoring's diagnostics) and acquire_body_preamble(),
-// with the candidate-evaluation primitives a streaming receiver can call one
-// rolling position at a time (make_body_prefix_reference,
-// estimate_body_prefix_frequency_radians, body_prefix_correlation,
-// characterize_body_candidate, body_candidate_is_valid) and the reference's own
-// sidelobe model (body_precursor_sidelobe_powers); and the delay-spread
-// estimate (estimate_body_preamble_delay_spread with its profile), which sizes
-// the equalizer before training.
-// Explained in the article series, Part 4 (acquisition: finding the burst),
-// Part 5 (the first path) and Part 6 (the equalizer); their unit tests are
-// tests/acquisition_tests.cpp, tests/first_path_tests.cpp and
-// tests/delay_spread_tests.cpp.
+// of the receiver a locked reference (BodyAcquisition). The demodulation loops
+// (root-raised-cosine matched filter, early-late symbol timing, and the
+// decision-directed CarrierTracker PLL) are in modem/common/dsp/timing_recovery.hpp.
 //
-// The full teaching walkthrough - pipeline diagram, worked example on the
-// demo's own output, equations, fading-failure modes, and debugging signals - is in
+// Read this header as two groups:
+//   1. Acquisition: BodyAcquisitionConfig / BodyAcquisition (+ diagnostics) and
+//      acquire_body_preamble(), with the candidate-evaluation primitives a
+//      streaming receiver can call one rolling position at a time
+//      (make_body_prefix_reference, estimate_body_prefix_frequency_radians,
+//      body_prefix_correlation, characterize_body_candidate,
+//      body_candidate_is_valid), and the streaming scan's retry of an invalid
+//      designator read at the prefix peak (refine_body_designator over a
+//      BodyCandidateHalfWindow).
+//   2. Delay-spread: estimate_body_preamble_delay_spread() + its profile, used
+//      to pick the equalizer geometry before training.
+//
+// The full teaching walkthrough - pipeline diagram, worked example with toy
+// numbers, equations, fading-failure modes, and debugging signals - is in
 //   modem/m110a/synchronization-and-acquisition-explainer.md
-// Implementation and its rationale are in synchronization.cpp.
+// Implementation and governed-evidence rationale are in synchronization.cpp.
 // =============================================================================
 
 namespace modem::m110a
 {
 
 using ::modem::common::IQSampleSpan;
+using ::modem::common::MutableIQSampleSpan;
 using ::modem::common::Result;
 using ::modem::common::Status;
 
 struct BodyAcquisitionConfig
 {
     float symbol_rate_hz{2400.0F};
-    float minimum_correlation{0.75F};          // the correlation floor
-    float maximum_frequency_offset_hz{120.0F}; // the carrier gate
-    std::size_t maximum_start_symbol{};        // the last start searched; 0 searches them all
-    // Earliest-path anchoring (on by default; false returns the strongest group
-    // as the scan leaves it). On a multipath channel every propagation path
-    // produces its own consensus group, offset by the path delay and all
-    // describing the same transmission. The strongest group, the one with the
-    // most supporting segments, is the ECHO whenever the direct path was the
-    // weaker through the segments the scan covers. The direct path then sits at
-    // a negative lag the equalizer's precursor span cannot reach, and the
-    // countdown decoded on that anchor can be off by a segment or two. With this
-    // flag the winner is re-anchored to the EARLIEST path of the same
-    // transmission (consensus group, then a multi-segment negative-lag prefix
-    // search), the designators and countdown are re-decoded on it, and the body
-    // boundary is the majority over every preamble segment.
+    float minimum_correlation{0.75F};
+    float maximum_frequency_offset_hz{120.0F};
+    std::size_t maximum_start_symbol{};
+    // Earliest-path anchoring, the default (`false` restores the acquisition
+    // from before it exactly). On a multipath channel every
+    // propagation path produces its own consensus group, offset by the path
+    // delay and all describing the same transmission; the earlier rule kept
+    // the group with the most supporting segments (then correlation), which
+    // on two equal-power paths is the ECHO in roughly a third of realizations
+    // (measured: 34 % at 300L, 32 % at 150L, 36 % at 75L on the corrected
+    // channel, carrying two thirds of the 300L error mass and all of the
+    // 150L/75L error mass). The direct path then sits at a negative lag that
+    // neither the delay-spread estimator (lags 0..15) nor the equalizer's
+    // precursor span can reach, and the countdown decoded on that anchor can
+    // be off by a segment or two. With this flag the winner is re-anchored to
+    // the EARLIEST path of the same transmission (consensus group, then a
+    // multi-segment negative-lag prefix search), the designators and
+    // countdown are re-decoded on it, and the body boundary is the majority
+    // over every preamble segment. Measured: 300L 4.36e-2 -> 4.30e-3 on the
+    // tuning block, held-out block 3.84e-2 -> 4.03e-3; with the absolute
+    // collapse trigger 1.22e-5.
     bool anchor_earliest_path{true};
     std::size_t anchor_maximum_path_delay_symbols{15U};
-    // Re-anchor only when the earlier path lies BEYOND the adaptive equalizer's
-    // precursor reach (its short geometry: 24 T/2 taps, cursor 12 = 6 symbols).
-    // Inside that reach the adaptive equalizer already handles a precursor path
-    // (the 2 ms rows of Table XX, 4.8 symbols), and moving the anchor there only
-    // re-rolls a marginal equalizer. The 5 ms rows sit at 12 symbols, far beyond
-    // it. The host's whole-burst turbo decoder needs the first path even at 2 ms,
-    // and runs with 3.
+    // Re-anchor only when the earlier path lies BEYOND the short geometry's
+    // precursor reach (24 T/2 taps, cursor 12 = 6 symbols). Inside that reach
+    // the shipped receiver already equalizes a precursor path (600L/1200L/2400L
+    // at 2 ms = 5 symbols: zero errors on hundreds of "ds=0" trials), and
+    // moving the anchor there only re-rolls a marginal DFE (measured: 2400L
+    // 10 -> 77 errors over 200 seeds when re-anchoring at 5 symbols). The
+    // 5 ms rows sit at 12 symbols, far beyond the reach.
     std::size_t anchor_minimum_path_delay_symbols{7U};
 };
 
-// What the earliest-path anchoring saw and decided, kept
+// What the earliest-path anchor step measured and chose, kept
 // on the acquisition for the host's diagnostics: the precursor search's
 // earliest significant lag and its power fraction of lag 0, the segments it
 // accumulated, and how the re-characterization walk fared (segments tried
@@ -136,6 +145,32 @@ void make_body_prefix_reference(std::span<::modem::common::IQSample, body_preamb
 // True when the characterized candidate names a supported mode with an
 // internally consistent countdown.
 [[nodiscard]] bool body_candidate_is_valid(const BodyAcquisition& candidate) noexcept;
+// A bounded view of raw T/2 ring samples. All indices are absolute, and
+// retained_first_half also excludes samples from before a frontend reset.
+struct BodyCandidateHalfWindow
+{
+    // The whole T/2 ring (slot = half index % ring.size()).
+    IQSampleSpan ring;
+    // The candidate's first prefix sample, on the T/2 half it was detected on.
+    std::uint64_t first_half{};
+    // The oldest half index still readable: the ring's retention and the
+    // front end's last reset, whichever is later.
+    std::uint64_t retained_first_half{};
+    // One past the newest half index written.
+    std::uint64_t written_half{};
+
+    // Offset in 48 kHz samples, restricted to [-10, 9]. Returns false before
+    // reading when the requested interpolation touches unavailable history.
+    [[nodiscard]] bool interpolate(::modem::common::MutableIQSampleSpan output, int offset) const noexcept;
+};
+
+// Invalid-only recognition fallback. Scratch holds at least 480 + 15
+// symbols (the segment and decode_channel_symbol's echo lookahead). The prefix
+// correlation, not the decoded designator, selects one of twenty sample offsets.
+// Returned carrier, correlation and coarse sampling grid remain unchanged.
+[[nodiscard]] BodyAcquisition refine_body_designator(const BodyCandidateHalfWindow& window, BodyAcquisition coarse, const BodyAcquisitionConfig& config, IQSampleSpan reference,
+                                                     ::modem::common::MutableIQSampleSpan scratch) noexcept;
+
 // The prefix reference's own structural power at negative lags 0..maximum_lag
 // (at most 15): the reference shifted into the previous segment's known tail,
 // scored as a path is (the noncoherent sum of its nine 32-chip block
@@ -143,14 +178,21 @@ void make_body_prefix_reference(std::span<::modem::common::IQSample, body_preamb
 // profile subtracts (sidelobe[lag] / sidelobe[0]) x power[0] so the main
 // path's sidelobes are not read as an earlier path.
 [[nodiscard]] std::array<float, 16U> body_precursor_sidelobe_powers(IQSampleSpan reference, std::size_t maximum_lag) noexcept;
+// The same structural power out to lag 31 (the previous segment's whole
+// closing channel symbol is known). A path d symbols LATER than the anchor
+// puts its own sidelobes into a precursor profile at lag + d: on a 5 ms row
+// (d = 12) the one at 23 reads as an earlier path eleven symbols ahead, where
+// nothing was sent. A profile that has measured the later path
+// subtracts (far[lag + d] / far[0]) x its power as well.
+inline constexpr std::size_t body_precursor_far_sidelobe_lags = 32U;
+[[nodiscard]] std::array<float, body_precursor_far_sidelobe_lags> body_precursor_far_sidelobe_powers(IQSampleSpan reference) noexcept;
 
 // Estimates the channel delay spread in whole symbols at the acquired
 // segment: the known acquisition prefix is correlated at symbol lags
 // 0..maximum_delay_symbols, each lag scored as the noncoherent sum of its
 // nine 32-chip block correlations so a fading path still registers, and the
 // largest lag whose power reaches the significance fraction of the strongest
-// path is returned (0 for a single-path channel), after each significant
-// echo's own sidelobes have been cancelled. Streaming owners use this
+// path is returned (0 for a single-path channel). Streaming owners use this
 // to select the equalizer geometry before training.
 // Optional diagnostic view of the estimator's decision inputs:
 // the sidelobe-corrected noncoherent lag-power profile it thresholded, the

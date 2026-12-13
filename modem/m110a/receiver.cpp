@@ -5,17 +5,18 @@
 ================================================================================
 receiver.cpp - BodyAdaptiveReceiver: the adaptive DFE + carrier equalizer engine
 ================================================================================
-Turns a located burst into equalized symbols. It trains on the preamble (running
-a frequency RACE between three hypotheses to beat fade-biased acquisition), runs
-under the equalizer geometry its caller configured from the measured delay
-spread, equalizes the body frame by frame (re-training on each probe,
-collapse-retraining a frame a fade knocked it off), and optionally runs the
-model-based CIR-MMSE engine instead. Its resumable training lets a streaming
-caller stay under a per-callback deadline and still produce exactly the result
-of the one-call path.
+The "brain" that turns a located burst into equalized symbols. It trains on the
+preamble (running a frequency RACE between three hypotheses to beat fade-biased
+acquisition), runs under the equalizer geometry its caller selected from the
+measured delay spread (serial_burst_decode and body_receive_stream choose it),
+equalizes the body frame by frame (re-training on each probe, collapse-retraining a
+frame the fading knocked it off), and optionally runs model-based engines (CIR-MMSE,
+or seeds a host-side whole-burst turbo decoder). Its resumable training lets a
+streaming caller stay under a per-callback deadline while remaining byte-identical to
+the monolithic path.
 
   INPUT  : received (T/2) symbols + a BodyAcquisition; the expected preamble tribits.
-  OUTPUT : equalized symbols (to the demapper/FEC); diagnostics.
+  OUTPUT : equalized symbols (to the demapper/FEC); diagnostics; an optional CIR seed.
   DEPENDS: equalizer (ProbeDfe), cir_equalizer, synchronization (CarrierTracker),
            demapper, scrambler.
 
@@ -25,12 +26,17 @@ KEY GROUPS
   the frequency race: finalize_hypothesis, advance_refine, grid_build_rows,
       advance_search_grid, dispatch_race, select_winner, complete_preamble_training
   equalize_block / equalize_frame (+ _impl) / equalize_75_group   the data walk
-  select_data_equalizer / seed_cir_state / *_cir                  the CIR engine
-The runtime engine (adaptive or cir_mmse) is chosen by select_data_equalizer;
-the default is always the adaptive gradient DFE. The CIR engine is host-only
-(compile-gated by M110_BODY_RECEIVER_CIR_ENGINE, 0 by default in receiver.hpp;
-the native build sets 1).
-Teaching walkthrough: modem/m110a/receiver-core-equalizer-explainer.md
+  select_data_equalizer / set_seed_channel_estimate / seed_cir_state / *_cir   engines
+The runtime engine (adaptive vs cir_mmse vs lmmse_siso) is chosen by
+select_data_equalizer; the shipped default is always the adaptive gradient DFE.
+The CIR/turbo engines are host-only (compile-gated by M110_BODY_RECEIVER_CIR_ENGINE,
+0 by default in receiver.hpp; the native build sets 1). The lmmse_siso / whole-burst
+turbo decoder runs in core/turbo_equalizer.hpp; this file only produces its CIR seed
+(cir_channel_seed carries BOTH candidate seed frequencies). The turbo loop's runtime
+levers - iterations, seed_frequency arbitration, log_map, and the opt-in default-off
+probe_noise_tracking / extrinsic_damping flags - live in TurboEqualizerOptions there,
+not here.
+Teaching walkthrough: modem/m110a/receiver-orchestration-explainer.md
 ================================================================================
 */
 
@@ -38,6 +44,7 @@ Teaching walkthrough: modem/m110a/receiver-core-equalizer-explainer.md
 
 #include "modem/common/constants.hpp"
 #include "modem/common/convert.hpp"
+#include "modem/common/sequence_detector.hpp"
 #include "modem/m110a/demapper.hpp"
 #include "modem/m110a/scrambler.hpp"
 
@@ -46,9 +53,12 @@ Teaching walkthrough: modem/m110a/receiver-core-equalizer-explainer.md
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <tuple>
+#include <vector>
 
 #include "modem/common/status.hpp"
 namespace modem::m110a
@@ -57,6 +67,7 @@ namespace modem::m110a
 using ::modem::common::as_real;
 using ::modem::common::BitSpan;
 using ::modem::common::BodyInterleave;
+using ::modem::common::CarrierTracker;
 using ::modem::common::cir_maximum_rows;
 using ::modem::common::cir_maximum_taps;
 using ::modem::common::cir_mmse_dfe_solve;
@@ -70,11 +81,18 @@ using ::modem::common::cir_tap_index;
 using ::modem::common::CirMmseGeometry;
 using ::modem::common::CirPolyphaseProblem;
 using ::modem::common::DataRate;
+using ::modem::common::detect_sequence;
+using ::modem::common::element_or;
+using ::modem::common::FixedCirChannel;
 using ::modem::common::index_in;
 using ::modem::common::IQSample;
 using ::modem::common::IQSampleSpan;
 using ::modem::common::make_cir_layout;
 using ::modem::common::MutableIQSampleSpan;
+using ::modem::common::sequence_detector_no_symbol;
+using ::modem::common::sequence_detector_scratch_sizes;
+using ::modem::common::SequenceDetectorGeometry;
+using ::modem::common::SequenceDetectorScratch;
 using ::modem::common::Status;
 using ::modem::common::StatusCode;
 using ::modem::common::to_offset;
@@ -86,16 +104,16 @@ using ::modem::common::two_pi;
 // single short probe run can claim and guards the reciprocal.
 constexpr float probe_noise_floor = 0.01F;
 
-// Frequency-hypothesis gating threshold. When the acquisition-trained
+// frequency-hypothesis gating threshold. When the acquisition-trained
 // preamble residual is at or below this value the frequency race is skipped.
-// It sits at the residual floor deliberately: inner_trainer_step clamps
+// It is pinned at the residual floor deliberately: inner_trainer_step clamps
 // mLastProbeError at probe_noise_floor, so at the floor no differential
 // or grid hypothesis can score strictly lower, and the race keeps the strict
 // minimum, which ties to the first (acquisition) hypothesis. Skipping there is
-// therefore outcome-identical to running the full race: the WCET is removed on
+// therefore outcome-identical to running the full race - the WCET is removed on
 // ideal-to-clean channels with no change to the selected receiver definition on
 // any channel. Raising it above the floor trades provable equivalence for an
-// empirical no-regression measurement.
+// empirical no-regression measurement on the governed rare-tail seeds.
 constexpr float body_preamble_race_skip_residual = probe_noise_floor;
 
 // A collapse retrain fires only when the mean probe residual is both a large
@@ -109,10 +127,11 @@ constexpr float collapse_retrain_threshold = 0.50F;
 constexpr float collapse_retrain_baseline_ratio = 2.0F;
 constexpr std::size_t collapse_retrain_passes = 4U;
 
-// Resumable escalation grid geometry. The grid is a running-float accumulator
-// (grid_offset advanced by preamble_grid_search_step) with the exact termination
-// bound below; together they fix the trial frequencies, so they must never be
-// replaced by a recomputed integer index.
+// - resumable escalation grid geometry. The grid is a running-float
+// accumulator (grid_offset advanced by preamble_grid_search_step) with the exact
+// termination bound below; both are load-bearing for byte-identity with the
+// former synchronous search_preamble_frequency_radians and must never be replaced
+// by a recomputed integer index.
 constexpr float preamble_grid_search_span = 0.08F;
 constexpr float preamble_grid_search_step = 0.008F;
 // Conservative credit weight of one grid quantum relative to one preamble
@@ -121,12 +140,14 @@ constexpr float preamble_grid_search_step = 0.008F;
 // budget; it never changes the decode (quota is a pure yield-placement knob).
 constexpr std::size_t preamble_grid_point_weight = 20U;
 
-// Winner memoization is complete only for the NLMS adaptation family
-// (ProbeDfe::NlmsState captures exactly what train_nlms mutates). RLS's
+// WP 5.6 Phase A - winner memoization is complete only for the NLMS adaptation
+// family (ProbeDfe::NlmsState captures exactly what train_nlms mutates). RLS's
 // inverse-correlation matrix and the CIR engine's seeded mCirState are not
 // captured, so those configurations fall back to the literal winner re-run.
-// The engine is a runtime selection, so the decision is the member predicate
-// memoize_winner() (adaptive engine + NLMS).
+//: the engine is a runtime selection, so the decision is the member
+// predicate memoize_winner() (adaptive engine + NLMS), evaluated where the former
+// compile-time constant was tested; the adaptive default takes the identical
+// branch it always did.
 
 static void make_equalizer_window(IQSampleSpan received_samples, std::size_t symbol_index, std::size_t samples_per_symbol, float carrier_phase, float frequency_radians_per_symbol,
                                   const ProbeDfe& equalizer, std::array<IQSample, ProbeDfe::maximum_feedforward_taps>& window) noexcept
@@ -134,12 +155,12 @@ static void make_equalizer_window(IQSampleSpan received_samples, std::size_t sym
     window.fill(IQSample{});
     const auto center_sample = symbol_index * samples_per_symbol + samples_per_symbol - 1U;
 
-    // The per-tap derotation phasor advances by a constant angle
+    // - the per-tap derotation phasor advances by a constant angle
     // (-frequency_radians_per_symbol / samples_per_symbol) as the tap index
     // increases, so seed it once and step it with one complex multiply per tap
-    // instead of a std::polar (~24 transcendentals/symbol). The ~1e-6 recurrence
-    // drift over the small feedforward span is far below the soft-decision
-    // margin.
+    // instead of a std::polar (~24 transcendentals/symbol). Decode-preserving:
+    // the ~1e-6 recurrence drift over the small feedforward span is far below
+    // the soft-decision margin (host decode==golden and the sweep guards hold).
     const auto inverse_samples_per_symbol = 1.0F / as_real(samples_per_symbol);
     const auto phasor_step = std::polar(1.0F, -frequency_radians_per_symbol * inverse_samples_per_symbol);
     const auto initial_symbol_offset = -as_real(equalizer.cursor()) * inverse_samples_per_symbol;
@@ -179,6 +200,7 @@ void BodyAdaptiveReceiver::reset() noexcept
     mSamplesPerSymbol = 1U;
     mLastProbeError = probe_noise_floor;
     mLastBlockProbeError = 0.0F;
+    mSequenceHistoryLength = 0U;
     mConfigured = false;
     mTrained = false;
 }
@@ -192,6 +214,24 @@ Status BodyAdaptiveReceiver::select_data_equalizer(BodyDataEqualizer engine) noe
 
     mDataEqualizer = engine;
     return Status::success();
+}
+
+Status BodyAdaptiveReceiver::set_seed_channel_estimate(bool enabled) noexcept
+{
+#if M110_BODY_RECEIVER_CIR_ENGINE
+    mSeedChannelEstimate = enabled;
+    return Status::success();
+#else
+    // The seed search is the CIR engine's own code and workspace; a build
+    // without it cannot produce a seed, and must say so rather than hand
+    // back unseeded values.
+    if (enabled)
+    {
+        return {StatusCode::unavailable, "the preamble channel seed needs the CIR engine compiled into this build"};
+    }
+
+    return Status::success();
+#endif
 }
 
 Status BodyAdaptiveReceiver::rearm() noexcept
@@ -210,6 +250,7 @@ Status BodyAdaptiveReceiver::rearm() noexcept
 #endif
     mLastProbeError = probe_noise_floor;
     mLastBlockProbeError = 0.0F;
+    mSequenceHistoryLength = 0U;
     mTrained = false;
     return Status::success();
 }
@@ -287,8 +328,9 @@ namespace
 // measurement noise to the per-tap prior mismatch, where the mismatch is the
 // channel's own innovation across one anchor interval plus the prior
 // estimate's error. The anchor-interval correlation is a design constant for
-// the conformance fading rates; the clamp keeps the solve's memory near one
-// coherence interval of the channel.
+// the qualification fading rates; the clamp keeps the solve inside the
+// one-coherence-interval memory regime that the failed gradient adaptation
+// proved necessary.
 constexpr float cir_anchor_correlation = 0.87F;
 
 [[nodiscard]] float cir_ridge_lambda(float noise_variance, std::size_t support_taps, float prior_power, float mean_row_weight) noexcept
@@ -299,15 +341,41 @@ constexpr float cir_anchor_correlation = 0.87F;
     const auto lambda = noise_variance * support / (innovation + prior_error);
     return lambda < 1.0F ? 1.0F : lambda > 16.0F ? 16.0F : lambda;
 }
+
+[[nodiscard]] bool mlse_debug_enabled() noexcept
+{
+#if defined(_MSC_VER)
+    std::size_t required_count{};
+    // The count includes the terminator, so an empty value still means present.
+    return ::getenv_s(&required_count, nullptr, 0U, "M110_MLSE_DEBUG") == 0 && required_count != 0U;
+#else
+    return std::getenv("M110_MLSE_DEBUG") != nullptr;
+#endif
+}
 #endif
 
+// - the polyphase lag layout (CirLayout / make_cir_layout /
+// cir_tap_index) moved verbatim to core/cir_equalizer.hpp so the turbo
+// engine indexes the same T/2 CIR the preamble search and the cir_mmse walk
+// do. Integer arithmetic only, so the move is decode-neutral.
+
 } // namespace
+
+// - the two escalation frequency-estimate helpers were folded into the
+// resumable machine and their standalone definitions removed:
+//   * the whole-preamble lag-1 differential (former refine_body_preamble_frequency)
+//     is now accumulated one index/quantum inside advance_refine();
+//   * the least-squares channel-fit grid (former search_preamble_frequency_radians)
+//     is now the sliced pair grid_build_rows() + advance_search_grid(), amortizing
+//     one grid point per callback.
+// Both keep the former arithmetic exactly; they had no caller outside the escalation.
 
 Status BodyAdaptiveReceiver::train_preamble_impl(IQSampleSpan received_samples, std::size_t samples_per_symbol, BitSpan expected_tribits, const BodyAcquisition& acquisition) noexcept
 {
     // Batch entry: arm the resumable machine and drive it to completion with an
-    // unbounded quota. Every batch caller reaches the sliced code this way, so
-    // every batch test exercises it too.
+    // unbounded quota. Every host caller (rx_decode, the sweep, the tests, the
+    // dwell harness) reaches the sliced code this way, so the phase5 golden and
+    // the dwells are a continuous byte-identity check on it.
     const auto status = begin_preamble_training(received_samples, samples_per_symbol, expected_tribits, acquisition);
 
     if (!status.is_ok())
@@ -327,6 +395,15 @@ Status BodyAdaptiveReceiver::train_preamble_impl(IQSampleSpan received_samples, 
 
 Status BodyAdaptiveReceiver::begin_preamble_training(IQSampleSpan received_samples, std::size_t samples_per_symbol, BitSpan expected_tribits, const BodyAcquisition& acquisition) noexcept
 {
+    // Whole-burst: the preamble's last symbols are the known history the in-walk
+    // sequence detector starts block 0 on (pure bookkeeping, no arithmetic).
+    mSequenceHistoryLength = std::min<std::size_t>(mSequenceHistory.size(), expected_tribits.size());
+
+    for (std::size_t index = 0U; index < mSequenceHistoryLength; ++index)
+    {
+        mSequenceHistory[index] = expected_tribits[expected_tribits.size() - mSequenceHistoryLength + index];
+    }
+
     if (!mConfigured || mSamplesPerSymbol != samples_per_symbol || received_samples.empty() || received_samples.size() != expected_tribits.size() * samples_per_symbol ||
         acquisition.symbol_rate_hz <= 0.0F)
     {
@@ -342,7 +419,7 @@ Status BodyAdaptiveReceiver::begin_preamble_training(IQSampleSpan received_sampl
     state.acquisition_frequency_radians = acquisition.frequency_offset_hz * two_pi / acquisition.symbol_rate_hz;
     state.result = Status::success();
 
-    // Frequency-hypothesis gating. Train the cheap acquisition
+    // - frequency-hypothesis gating. Train the cheap acquisition
     // hypothesis first (resumable, sliced across callbacks) and measure its
     // supervised residual; on clean channels that residual reaches the clamped
     // floor and the race is skipped outcome-identically in step_preamble_training.
@@ -374,7 +451,7 @@ Status BodyAdaptiveReceiver::begin_preamble_training(IQSampleSpan received_sampl
 // -----------------------------------------------------------------------------
 BodyAdaptiveReceiver::PreambleStepOutcome BodyAdaptiveReceiver::step_preamble_training(std::size_t quota) noexcept
 {
-    // Resumable outer stage machine. Spend up to `quota` credits across
+    // - resumable outer sequencer. Spend up to `quota` credits across
     // whatever stages are active (one preamble symbol-update = 1 credit, one grid
     // point = preamble_grid_point_weight), yielding `running` when the budget is
     // exhausted and more work remains. The batch path (quota == max) drives the
@@ -475,10 +552,12 @@ void BodyAdaptiveReceiver::finalize_hypothesis() noexcept
     {
         state.acquisition_residual = mLastProbeError;
 
-        // Skip gate: on clean channels the acquisition residual reaches the
+        // skip gate: on clean channels the acquisition residual reaches the
         // clamped floor, so no differential/grid hypothesis can score strictly
         // lower and the race is outcome-identical to skipping it.
-        if (state.acquisition_residual <= body_preamble_race_skip_residual)
+        //: a host diagnostic may pin training to the acquisition
+        // hypothesis (known-frequency run); the default keeps the race.
+        if (state.acquisition_residual <= body_preamble_race_skip_residual || !mPreambleRaceEnabled)
         {
             complete_preamble_training();
             return;
@@ -487,14 +566,15 @@ void BodyAdaptiveReceiver::finalize_hypothesis() noexcept
         // Fading channel: escalate. Every frequency estimate is only a candidate
         // hypothesis, never a blind replacement: on fading realizations whose
         // acquisition estimate was already correct, the whole-preamble differential
-        // can itself pick up a multi-hertz fading-Doppler bias, and at 5 Hz
-        // spreads both estimators can be biased by tens of hertz at
+        // can itself pick up a multi-hertz fading-Doppler bias (1200L seed 7271:
+        // 0 -> 1991 bit errors from a "correction" at a true offset of -0.1 Hz),
+        // and at 5 Hz spreads both estimators can be biased by tens of hertz at
         // once, which is why the channel-fit grid supplies a third candidate. The
         // decision is always by measurement: train under every distinct hypothesis
         // and keep whichever leaves the smallest supervised residual over the
         // preamble tail. The already-trained acquisition hypothesis is the first
         // entrant, so the training order is immaterial (each attempt fully resets
-        // the trained state) and the strict minimum ties to it, reproducing the
+        // the trained state) and the strict minimum ties to it - reproducing the
         // ungated three-hypothesis race.
         mLastPreambleRaceEscalated = true;
         state.candidate_frequencies[0] = state.acquisition_frequency_radians;
@@ -503,7 +583,7 @@ void BodyAdaptiveReceiver::finalize_hypothesis() noexcept
         state.best_index = 0U;
         state.best_residual = state.acquisition_residual;
 
-        // Winner memoization. Capture the acquisition end-state
+        // WP 5.6 Phase A - winner memoization. Capture the acquisition end-state
         // now: refine/search_build/search_grid provably touch neither mEqualizer
         // nor mCarrierTracker, so this is byte-identical to capturing it just
         // before the candidate loop (as the monolith did), and it covers the common
@@ -561,9 +641,10 @@ void BodyAdaptiveReceiver::finalize_hypothesis() noexcept
 
 std::size_t BodyAdaptiveReceiver::advance_refine(std::size_t credits) noexcept
 {
-    // Accumulate the whole-preamble lag-1 differential one index/quantum,
-    // starting at index 1, in a fixed summation order, so std::arg(refine_accum)
-    // does not depend on how the work is sliced. On completion, append the refined candidate (if in the trust
+    // Sliced form of the former refine_body_preamble_frequency: accumulate the whole-preamble
+    // lag-1 differential one index/quantum, starting at index 1, in the exact
+    // summation order, so std::arg(refine_accum) is bit-identical to the batch
+    // function. On completion, append the refined candidate (if in the trust
     // window) and dispatch to the grid (fractional modes) or the race.
     auto& state = mTrainState;
     const auto samples_per_symbol = state.samples_per_symbol;
@@ -610,7 +691,8 @@ std::size_t BodyAdaptiveReceiver::advance_refine(std::size_t credits) noexcept
 void BodyAdaptiveReceiver::grid_build_rows() noexcept
 {
     // One-shot build of the two T-spaced polyphase problems for the channel-fit
-    // grid. The frozen raw samples / offsets are promoted into mFitWorkspace so the
+    // grid, identical to the former search_preamble_frequency_radians prologue.
+    // The frozen raw samples / offsets are promoted into mFitWorkspace so the
     // per-point solve can resume between grid points.
     auto& state = mTrainState;
     const auto received_samples = state.samples;
@@ -677,11 +759,11 @@ void BodyAdaptiveReceiver::grid_build_rows() noexcept
 
 std::size_t BodyAdaptiveReceiver::advance_search_grid(std::size_t credits) noexcept
 {
-    // The channel-fit grid, one grid point/quantum. grid_offset is the running
-    // float accumulator advanced by preamble_grid_search_step with a fixed
-    // termination bound, never a recomputed integer index, so the trial
-    // frequencies and the strict minimum do not depend on how the work is
-    // sliced. On completion, adopt the
+    // Sliced form of the search_preamble_frequency_radians grid loop: one grid
+    // point/quantum. grid_offset is the running float accumulator advanced by
+    // preamble_grid_search_step with the exact original termination bound - never a
+    // recomputed integer index - so the sequence of trial frequencies and the
+    // strict-minimum are bit-identical to the monolith. On completion, adopt the
     // grid minimum (if any distinct point solved) and dispatch the race.
     auto& state = mTrainState;
     auto& even = mFitWorkspace.even_problem;
@@ -744,16 +826,18 @@ std::size_t BodyAdaptiveReceiver::advance_search_grid(std::size_t credits) noexc
             {
                 total += odd_residual;
 
-                // A grid minimum at the +-span boundary is not a validated
-                // interior optimum: the residual was still falling toward the
-                // edge, the signature of a frequency alias overfitting a faded
-                // preamble segment rather than a true carrier offset. Only
-                // interior points are eligible as the estimate. A genuine large
-                // offset still lands interior because acquisition centres the
-                // +-30 Hz search on it, and clean channels skip the whole race.
-                // The grid_offset accumulation and termination bound are the
-                // same for every point, so the trial frequencies do not
-                // change.
+                // fix - a grid minimum at the ±span boundary is not a
+                // validated interior optimum: the residual was still falling toward
+                // the edge, the signature of a frequency alias overfitting a faded
+                // preamble segment rather than a true carrier offset (75L 2 dB
+                // seed 61045: the +0.08 rad edge point, +30.6 Hz, won and dragged
+                // preamble training to a 44 Hz alias -> 36-bit scar; the batch
+                // receiver, which runs no such grid, decoded it exact). Only interior
+                // points are eligible as the estimate. A genuine large offset still
+                // lands interior because acquisition centres the +-30 Hz search on it;
+                // clean channels skip the whole race, so the golden sweeps are
+                // untouched. The grid_offset accumulation and termination bound are
+                // unchanged, so the resumable trial sequence stays byte-identical.
                 const auto interior_point = std::fabs(state.grid_offset) < preamble_grid_search_span - 0.5F * preamble_grid_search_step;
 
                 if (interior_point && total < state.grid_best_residual)
@@ -841,6 +925,23 @@ void BodyAdaptiveReceiver::complete_preamble_training() noexcept
     // the winner's trained state live in mEqualizer/mCarrierTracker: trained
     // last, restored from the memoized snapshot, or literally re-run.
     auto& state = mTrainState;
+
+#if M110_BODY_RECEIVER_CIR_ENGINE
+    // seed-only mode: run the preamble CIR seed search once, on
+    // that winner state, committing nothing to the live receiver. The
+    // CIR-family engines instead seed inside inner_trainer_step at the end
+    // of every hypothesis (their walk needs the committed tracker and
+    // precursor), and the last of those - the winner's, which they re-run -
+    // is what this computes from identical inputs: the memoized restore hands
+    // back the same tracker phase and frequency and the same tail residual the
+    // re-run would leave, the geometry and the frozen training samples are the
+    // same, and the search reads nothing else the race changed. Nothing the
+    // adaptive walk consumes is touched, so its decode stays bit-identical.
+    if (mSeedChannelEstimate && mDataEqualizer == BodyDataEqualizer::adaptive && state.samples_per_symbol == 2U)
+    {
+        seed_cir_state(state.samples, state.samples_per_symbol, state.tribits, false);
+    }
+#endif
 
     state.result = Status::success();
     state.stage = PreambleTrainState::Stage::complete;
@@ -953,11 +1054,11 @@ std::size_t BodyAdaptiveReceiver::inner_trainer_step(std::size_t quota, bool& fi
             mTrained = true;
 
 #if M110_BODY_RECEIVER_CIR_ENGINE
-            // The CIR engine seeds its channel state from every hypothesis's
-            // training; the winner's, trained or re-run last, is the one kept.
-            if (mDataEqualizer == BodyDataEqualizer::cir_mmse && state.samples_per_symbol == 2U)
+            // The lmmse_siso engine consumes the same preamble
+            // CIR seed through cir_channel_seed().
+            if ((mDataEqualizer == BodyDataEqualizer::cir_mmse || mDataEqualizer == BodyDataEqualizer::lmmse_siso) && state.samples_per_symbol == 2U)
             {
-                seed_cir_state(state.samples, state.samples_per_symbol, state.tribits);
+                seed_cir_state(state.samples, state.samples_per_symbol, state.tribits, true);
             }
 #endif
 
@@ -1000,9 +1101,18 @@ Status BodyAdaptiveReceiver::equalize_block_supervised_impl(IQSampleSpan receive
     }
 
 #if M110_BODY_RECEIVER_CIR_ENGINE
-    // The CIR engine re-equalizes on its own supervised walk.
-    if (mDataEqualizer == BodyDataEqualizer::cir_mmse && samples_per_symbol == 2U && plan.mode.data_rate != DataRate::bps75 && mCirState.seeded)
+    // lmmse_siso has no supervised in-receiver walk of its own: its turbo loop
+    // is a host-side transmission-scope processor (core/turbo_equalizer.hpp),
+    // so inside the receiver it takes the CIR family's walk on the shared seed.
+    if ((mDataEqualizer == BodyDataEqualizer::cir_mmse || mDataEqualizer == BodyDataEqualizer::lmmse_siso) && samples_per_symbol == 2U && plan.mode.data_rate != DataRate::bps75 && mCirState.seeded)
     {
+        // measurement: route the uncoded 4800 supervised block through the
+        // reduced-state sequence detector (genie CIR) when armed; else the MMSE-DFE.
+        if (mSequenceDetectorEnabled && plan.mode.data_rate == DataRate::bps4800)
+        {
+            return equalize_block_mlse(received_samples, plan, reference_tribits, equalized_symbols);
+        }
+
         return equalize_block_supervised_cir(received_samples, plan, reference_tribits, equalized_symbols);
     }
 #endif
@@ -1054,11 +1164,15 @@ Status BodyAdaptiveReceiver::equalize_block_supervised_impl(IQSampleSpan receive
         // Every supervised symbol contributes to the local channel-state
         // estimate, so the weight resolution improves over the probe-only
         // estimate of the unsupervised pass; the demapper contract (scale by
-        // the reciprocal local residual power) is unchanged. The weight stays
-        // uniform across the frame, without the unsupervised walk's per-symbol
-        // interpolation: a caller that compares passes by re-encode
-        // consistency needs a stable per-frame confidence, and interpolating
-        // here measurably hurt the iterative pass.
+        // the reciprocal local residual power) is unchanged.
+        // Every supervised symbol contributes to the local channel-state
+        // estimate, so the weight resolution improves over the probe-only
+        // estimate of the unsupervised pass; the demapper contract (scale by
+        // the reciprocal local residual power) is unchanged. Per-symbol
+        // interpolation was tried here and measurably regressed the
+        // iterative pass (150L 0 -> 4 errors, 300L 5.55e-3 -> 5.98e-3 on the
+        // governed 5 ms/5 Hz seeds), because the re-encode self-consistency
+        // gate depends on a stable per-frame confidence; kept uniform here.
         const auto frame_symbols = plan.frame_symbols();
         const auto frame_error = std::max(frame_residual_energy / as_real(frame_symbols), probe_noise_floor);
         const auto weight = 2.0F / (previous_probe_error + frame_error);
@@ -1085,7 +1199,12 @@ Status BodyAdaptiveReceiver::equalize_block_impl(IQSampleSpan received_samples, 
     }
 
 #if M110_BODY_RECEIVER_CIR_ENGINE
-    if (mDataEqualizer == BodyDataEqualizer::cir_mmse && samples_per_symbol == 2U && plan.mode.data_rate != DataRate::bps75 && mCirState.seeded)
+    // lmmse_siso: the turbo loop needs every block of the burst
+    // plus the transmission-scope SISO decoder, which this one-block contract
+    // cannot express; the host drives core/turbo_equalizer.hpp from the seed
+    // (cir_channel_seed()). A caller that still asks this entry point for a
+    // block gets the CIR family's single-pass walk on the same seed.
+    if ((mDataEqualizer == BodyDataEqualizer::cir_mmse || mDataEqualizer == BodyDataEqualizer::lmmse_siso) && samples_per_symbol == 2U && plan.mode.data_rate != DataRate::bps75 && mCirState.seeded)
     {
         return equalize_block_cir(received_samples, plan, equalized_symbols);
     }
@@ -1260,9 +1379,8 @@ Status BodyAdaptiveReceiver::equalize_frame_impl(IQSampleSpan received_samples, 
     // instead of the collapsed equilibrium.
     const auto mean_probe_error = probe_error_energy / as_real(plan.known_symbols_per_probe);
 
-    // The absolute term (default body_receiver_collapse_absolute_threshold,
-    // 0.9) declares the full outage the relative test misses at low SNR; see
-    // set_collapse_absolute_threshold.
+    // The absolute term is a diagnostic (default +infinity, never
+    // fires); see set_collapse_absolute_threshold.
     if ((mean_probe_error > collapse_retrain_threshold && mean_probe_error > collapse_retrain_baseline_ratio * state.baseline_probe_error) || mean_probe_error > mCollapseAbsoluteThreshold)
     {
         mEqualizer.clear_decision_history();
@@ -1293,7 +1411,7 @@ Status BodyAdaptiveReceiver::equalize_frame_impl(IQSampleSpan received_samples, 
     // probes bracketing the frame supply that local power estimate; the
     // floor bounds the weight a short probe run can claim.
     const auto probe_error = std::max(mean_probe_error, probe_noise_floor);
-    // Per-symbol channel-state weighting. The frame's unknown
+    // - per-symbol channel-state weighting. The frame's unknown
     // symbols sit between the previous probe (frame start) and this frame's
     // probe (frame end); under fast (5 Hz) fading the reliability varies across
     // the frame, but a single frame-average weight demaps every symbol with the
@@ -1405,7 +1523,7 @@ Status BodyAdaptiveReceiver::equalize_75_group_impl(IQSampleSpan received_sample
 // every nonzero even half-symbol lag), where the joint T/2 problem would be
 // neither.
 
-void BodyAdaptiveReceiver::seed_cir_state(IQSampleSpan received_samples, std::size_t samples_per_symbol, BitSpan expected_tribits) noexcept
+void BodyAdaptiveReceiver::seed_cir_state(IQSampleSpan received_samples, std::size_t samples_per_symbol, BitSpan expected_tribits, bool commit_live_state) noexcept
 {
     mCirState.seeded = false;
 
@@ -1431,12 +1549,12 @@ void BodyAdaptiveReceiver::seed_cir_state(IQSampleSpan received_samples, std::si
     // short precursor, silently unmodeling its energy as noise; the
     // frequency axis exists because the training-frequency selection can be
     // fading-biased by tens of hertz, and a static ramp error rotates
-    // successive channel anchors by radians, which tap interpolation cannot
-    // survive (per-symbol tracking only degrades). The regressors are
-    // frequency-independent, so each alignment builds its rows once and the
-    // frequency grid only re-derotates the observations. The seed anchor
-    // phase is fixed at the body start, so the adopted slope keeps the body
-    // entry phase-continuous.
+    // successive channel anchors by radians - fatal to tap interpolation
+    // where the per-symbol-tracking incumbent merely limps. The regressors
+    // are frequency-independent, so each alignment builds its rows once and
+    // the frequency grid only re-derotates the observations. The seed
+    // anchor phase is pinned at the body start, so the adopted slope keeps
+    // the body entry phase-continuous.
     auto& even = mFitWorkspace.even_problem;
     auto& odd = mFitWorkspace.odd_problem;
     std::array<IQSample, cir_maximum_rows> even_raw{};
@@ -1553,9 +1671,23 @@ void BodyAdaptiveReceiver::seed_cir_state(IQSampleSpan received_samples, std::si
     }
 
     const auto layout = make_cir_layout(mEqualizer.feedforward_taps(), best_precursor);
-    // The CIR walk continues from the searched carrier ramp and precursor.
-    mCarrierTracker.reset(theta_end, best_frequency);
-    mFitWorkspace.support_precursor = best_precursor;
+    // The seed epoch's carrier ramp as the tracker itself holds it (reset()
+    // wraps the phase and clamps the frequency), computed on a scratch copy
+    // so the seed-only mode records exactly the values a
+    // committing seed leaves in the live tracker while the live tracker -
+    // the adaptive walk's - stays untouched.
+    CarrierTracker seed_tracker = mCarrierTracker;
+    seed_tracker.reset(theta_end, best_frequency);
+
+    if (commit_live_state)
+    {
+        mCarrierTracker.reset(theta_end, best_frequency);
+        mFitWorkspace.support_precursor = best_precursor;
+    }
+
+    mCirState.seed_precursor = best_precursor;
+    mCirState.seed_carrier_phase = seed_tracker.phase_radians();
+    mCirState.seed_carrier_frequency = seed_tracker.frequency_radians_per_symbol();
     mCirState.channel.fill(IQSample{});
 
     for (std::size_t index = 0U; index < layout.even_taps; ++index)
@@ -1630,6 +1762,53 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
     auto previous_weight_error = std::max(mCirState.anchor_residual, probe_noise_floor);
     float block_probe_error_energy{};
     std::size_t block_probe_symbols{};
+
+    // Whole-burst (4800-U fading): the reduced-state sequence detector as the
+    // walk's DATA detector. The MMSE-DFE detects on the first-arriving energy and
+    // cancels the echo as ISI, so when the direct path fades it forfeits the
+    // echo's diversity (measured: the DFE and the genie-trained DFE both collapse
+    // on deep-direct-fade frames where the genie-CIR detector does not, seed-7
+    // block 0: 170/77 -> 12 symbol errors). Here the detector runs per frame on
+    // the walk's OWN tracked channel (the winning anchor's CIR, the tracked
+    // carrier ramp) and replaces only the emitted data decisions; the CIR fit,
+    // the probe rows, the anchor arbitration and the carrier update are the
+    // walk's, untouched. Armed by set_sequence_detector_enabled for 4800 only;
+    // off (the default) leaves the walk byte-identical.
+    const bool sequence_armed = mSequenceDetectorEnabled && plan.mode.data_rate == DataRate::bps4800;
+    std::array<IQSample, 8U> sequence_constellation{};
+    SequenceDetectorGeometry sequence_geometry{};
+    std::vector<float> sequence_metric;
+    std::vector<std::uint8_t> sequence_survivors;
+    std::vector<std::uint8_t> sequence_traceback;
+    std::vector<IQSample> sequence_matched;
+    std::vector<IQSample> sequence_autocorrelation;
+    std::vector<std::uint8_t> sequence_known;
+    std::vector<std::uint8_t> sequence_decisions;
+
+    if (sequence_armed)
+    {
+        for (std::size_t index = 0U; index < sequence_constellation.size(); ++index)
+        {
+            sequence_constellation[index] = psk8_symbol(::modem::common::narrow<std::uint8_t>(index));
+        }
+
+        // Trellis geometry as equalize_block_mlse: the echo lag must sit inside the
+        // state (per-survivor cancellation of a strong far tap collapses, measured).
+        const std::size_t memory = std::min<std::size_t>((layout.support - 1U) / 2U, 6U);
+        sequence_geometry.channel_memory = std::max<std::size_t>(memory, 1U);
+        sequence_geometry.state_symbols = std::max<std::size_t>(std::min<std::size_t>(memory == 0U ? 1U : memory, 5U), 1U);
+        sequence_geometry.constellation_size = 8U;
+        sequence_geometry.soft_output = false;
+        sequence_geometry.block_symbols = unknown + known;
+        const auto sizes = sequence_detector_scratch_sizes(sequence_geometry);
+        sequence_metric.resize(sizes.metric_floats);
+        sequence_survivors.resize(sizes.survivor_bytes);
+        sequence_traceback.resize(sizes.traceback_bytes);
+        sequence_matched.resize(sequence_geometry.block_symbols);
+        sequence_autocorrelation.resize(sequence_geometry.channel_memory + 1U);
+        sequence_known.resize(sequence_geometry.block_symbols);
+        sequence_decisions.resize(sequence_geometry.block_symbols);
+    }
 
     const auto commit_history = [&](IQSample decision) noexcept
     {
@@ -1859,7 +2038,7 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
             }
 
             const auto mean_row_weight = 0.5F * weight_sum;
-            const auto lambda = lambda_scale * cir_ridge_lambda(mCirState.noise_variance, layout.support, prior_power, mean_row_weight);
+            const auto lambda = lambda_scale * mCirPriorScale * cir_ridge_lambda(mCirState.noise_variance, layout.support, prior_power, mean_row_weight);
             const auto epsilon = 1.0e-3F * std::max(mean_row_weight, 1.0F);
             float even_residual{};
             float odd_residual{};
@@ -1925,14 +2104,14 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
             // realizations fail even noiseless while per-symbol adaptation
             // rides through), and per-symbol adaptation alone spirals. The
             // delta gives the intra-frame agility, its leak drains any bad
-            // update within ~20 symbols, and the solved anchors reset the
+            // update within ~20 symbols, and the solved anchors re-pin the
             // base every probe, so neither failure mode survives.
-            constexpr float delta_step = 0.25F;
             constexpr float delta_leak = 0.95F;
             std::array<IQSample, ProbeDfe::maximum_feedforward_taps> delta_feedforward{};
             std::array<IQSample, ProbeDfe::maximum_feedback_taps> delta_feedback{};
             const auto adapt_delta = [&](const std::array<IQSample, ProbeDfe::maximum_feedforward_taps>& window_view, IQSample error) noexcept
             {
+                constexpr float delta_step = 0.25F;
                 float energy{};
 
                 for (std::size_t tap = 0U; tap < feedforward_taps; ++tap)
@@ -2032,11 +2211,12 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
         // Dual-candidate anchor, decided by measurement: the decision-row
         // anchor tracks best while pass-1 decisions hold, but once they rot
         // the least squares fits the wrong decisions self-consistently and
-        // the estimate spirals into whole-block outages on the 5 ms/5 Hz
-        // channel. The decision-free anchor (clean probe rows plus the
+        // the estimate spirals - the measured 300L 5 ms/5 Hz whole-block
+        // outages. The decision-free anchor (clean probe rows plus the
         // previous-channel prior) cannot spiral, only lag. The probe
-        // residual over known symbols is an unbiased arbiter between them,
-        // the same measured selection the training-frequency race uses.
+        // residual over known symbols is a measured comparison between them,
+        // exactly the measured-selection principle the training-frequency
+        // fix established.
         struct AnchorCandidate
         {
             std::array<IQSample, cir_maximum_taps> channel{};
@@ -2164,8 +2344,8 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
                             mCirState.recovery_odd_problem.rows = 0U;
                             // The outage left the stale left anchor useless,
                             // so this frame filters entirely on the
-                            // re-acquired taps; the rerun also restores a
-                            // valid probe residual for the CSI weight.
+                            // re-acquired taps; the rerun also restores an
+                            // measured probe residual for the CSI weight.
                             mCirState.anchor_feedforward = frame_feedforward;
                             mCirState.anchor_feedback = frame_feedback;
                             run_outputs();
@@ -2188,6 +2368,92 @@ Status BodyAdaptiveReceiver::equalize_block_cir(IQSampleSpan received_half_symbo
         for (std::size_t symbol = 0U; symbol < unknown; ++symbol)
         {
             equalized_symbols[frame_first + symbol] *= weight;
+        }
+
+        if (sequence_armed)
+        {
+            // Whole-burst: detect this frame's data on the walk's tracked channel.
+            // A degraded frame (both anchors failed) detects on the last good CIR.
+            const auto& sequence_channel = degraded ? mCirState.channel : candidate_channel;
+            const auto support = layout.support;
+            const auto precursor = layout.precursor;
+            const auto cursor = mEqualizer.cursor();
+            const auto channel_column0 = [&](std::size_t tap) noexcept -> IQSample
+            {
+                const auto position = to_offset(tap) - to_offset(cursor) + to_offset(precursor);
+                return element_or(std::span<const IQSample>{sequence_channel.data(), support}, position);
+            };
+
+            for (std::size_t lag = 0U; lag <= sequence_geometry.channel_memory; ++lag)
+            {
+                IQSample accumulator{};
+
+                for (std::size_t q = 0U; q + 2U * lag < support; ++q)
+                {
+                    accumulator += std::conj(sequence_channel[q]) * sequence_channel[q + 2U * lag];
+                }
+
+                sequence_autocorrelation[lag] = accumulator;
+            }
+
+            // The segment is exactly this frame (data + probes); the trellis starts
+            // in the state defined by the known symbols before it (the previous
+            // frame's probes, or the preamble tail for the first frame of block 0,
+            // carried in mSequenceHistory), so the first data symbols see the true
+            // pre-frame ISI instead of none.
+            const std::size_t segment_first = frame_first;
+            const std::size_t segment_length = unknown + known;
+            const auto sequence_phase = [&](std::size_t symbol) noexcept { return theta + frequency * (as_real(symbol) - as_real(frame_first)); };
+
+            for (std::size_t position = 0U; position < segment_length; ++position)
+            {
+                const auto symbol_index = segment_first + position;
+                make_equalizer_window(received_half_symbols, symbol_index, 2U, sequence_phase(symbol_index), frequency, mEqualizer, window);
+                IQSample value{};
+
+                for (std::size_t tap = 0U; tap < feedforward_taps; ++tap)
+                {
+                    value += window[tap] * std::conj(channel_column0(tap));
+                }
+
+                sequence_matched[position] = value;
+                sequence_known[position] = symbol_index >= probe_first ? psk8_hard_demapper(probe_reference[symbol_index - probe_first]) : sequence_detector_no_symbol;
+            }
+
+            std::array<std::uint8_t, 16U> initial_history{};
+            const auto history_count = std::min<std::size_t>(mSequenceHistoryLength, sequence_geometry.channel_memory);
+
+            for (std::size_t index = 0U; index < history_count; ++index)
+            {
+                // mSequenceHistory is newest-LAST; the detector requires newest-FIRST.
+                initial_history[index] = mSequenceHistory[mSequenceHistoryLength - 1U - index];
+            }
+
+            FixedCirChannel channel{};
+            channel.matched_filter_outputs = std::span<const IQSample>{sequence_matched.data(), segment_length};
+            channel.autocorrelation_taps = std::span<const IQSample>{sequence_autocorrelation};
+            channel.constellation = std::span<const IQSample>{sequence_constellation};
+            channel.known_index = std::span<const std::uint8_t>{sequence_known.data(), segment_length};
+            channel.initial_history = std::span<const std::uint8_t>{initial_history.data(), history_count};
+            SequenceDetectorGeometry frame_geometry = sequence_geometry;
+            frame_geometry.block_symbols = segment_length;
+            SequenceDetectorScratch scratch{std::span<float>{sequence_metric}, std::span<std::uint8_t>{sequence_survivors}, std::span<std::uint8_t>{sequence_traceback}};
+
+            if (detect_sequence(channel, frame_geometry, scratch, std::span<std::uint8_t>{sequence_decisions.data(), segment_length}).is_ok())
+            {
+                for (std::size_t symbol = 0U; symbol < unknown; ++symbol)
+                {
+                    equalized_symbols[frame_first + symbol] = psk8_symbol(sequence_decisions[symbol]);
+                }
+            }
+
+            // This frame's probes become the known history of the next frame/block.
+            mSequenceHistoryLength = std::min<std::size_t>(known, mSequenceHistory.size());
+
+            for (std::size_t symbol = 0U; symbol < mSequenceHistoryLength; ++symbol)
+            {
+                mSequenceHistory[symbol] = psk8_hard_demapper(probe_reference[known - mSequenceHistoryLength + symbol]);
+            }
         }
 
         if (mean_probe_error < collapse_retrain_baseline_ratio * baseline)
@@ -2522,9 +2788,361 @@ Status BodyAdaptiveReceiver::equalize_block_supervised_cir(IQSampleSpan received
     mCirState.anchor_symbol -= as_real(plan.transmitted_symbols);
     mLastProbeError = previous_weight_error;
     mLastBlockProbeError = block_residual_energy / as_real(plan.transmitted_symbols);
+    note_block_tail_history(plan, reference_tribits);
     return Status::success();
 }
 
+// - reduced-state sequence detector for the uncoded 4800-U diversity
+// gap. Per frame: fit a genie CIR from the probes (true references, same rows as
+// equalize_block_supervised_cir), then instead of the diversity-losing MMSE-DFE,
+// run the Ungerboeck RSSE (core/sequence_detector) over the frame's data symbols -
+// its matched filter combines BOTH paths (order-2 diversity) and the trellis
+// resolves the echo ISI. Measurement path (genie CIR isolates the detector).
+Status BodyAdaptiveReceiver::equalize_block_mlse(IQSampleSpan received_half_symbols, const BodyBlockPlan& plan, BitSpan reference_tribits, MutableIQSampleSpan equalized_symbols) noexcept
+{
+    const auto layout = make_cir_layout(mEqualizer.feedforward_taps(), mFitWorkspace.support_precursor);
+    const auto feedforward_taps = mEqualizer.feedforward_taps();
+    const auto cursor = mEqualizer.cursor();
+    const auto support = layout.support;
+    const auto precursor = layout.precursor;
+    const auto unknown = plan.unknown_symbols_per_probe;
+    const auto known = plan.known_symbols_per_probe;
+    const auto frames = plan.data_channel_symbols / unknown;
+
+    if (unknown == 0U || frames == 0U || support == 0U)
+    {
+        return {StatusCode::invalid_argument, "MLSE block layout is unsupported"};
+    }
+
+    std::array<IQSample, 8U> constellation{};
+
+    for (std::uint8_t index = 0U; index < 8U; ++index)
+    {
+        constellation[index] = psk8_symbol(index);
+    }
+
+    auto theta = mCarrierTracker.phase_radians();
+    auto frequency = mCarrierTracker.frequency_radians_per_symbol();
+
+    std::array<IQSample, ProbeDfe::maximum_feedforward_taps> window{};
+    std::array<IQSample, cir_maximum_taps> candidate_channel{};
+    std::array<IQSample, cir_polyphase_taps> even_taps{};
+    std::array<IQSample, cir_polyphase_taps> odd_taps{};
+    std::array<IQSample, cir_polyphase_taps> even_prior{};
+    std::array<IQSample, cir_polyphase_taps> odd_prior{};
+
+    const auto reference_symbol = [&](std::ptrdiff_t symbol) noexcept -> IQSample
+    {
+        const auto index = index_in(symbol, plan.transmitted_symbols);
+        return index ? psk8_symbol(reference_tribits[*index]) : IQSample{};
+    };
+
+    // Trellis geometry: channel memory (max autocorrelation lag) and state depth.
+    // The echo tap MUST sit inside the state (a strong far tap cancelled per-survivor
+    // collapses - measured), so state spans the significant lags; the weak RRC tail
+    // beyond it is cancelled per-survivor.
+    const std::size_t memory = std::min<std::size_t>((support - 1U) / 2U, 6U);
+    const std::size_t state_symbols = std::min<std::size_t>(memory == 0U ? 1U : memory, 5U);
+    const std::size_t lead = memory;
+
+    SequenceDetectorGeometry geometry{};
+    geometry.channel_memory = std::max<std::size_t>(memory, 1U);
+    geometry.state_symbols = std::max<std::size_t>(state_symbols, 1U);
+    geometry.constellation_size = 8U;
+    geometry.soft_output = false;
+    geometry.block_symbols = lead + unknown + known;
+    const auto sizes = sequence_detector_scratch_sizes(geometry);
+
+    std::vector<float> metric(sizes.metric_floats);
+    std::vector<std::uint8_t> survivors(sizes.survivor_bytes);
+    std::vector<std::uint8_t> traceback(sizes.traceback_bytes);
+    std::vector<IQSample> matched(geometry.block_symbols);
+    std::vector<IQSample> autocorrelation(geometry.channel_memory + 1U);
+    std::vector<std::uint8_t> known_index(geometry.block_symbols);
+    std::vector<std::uint8_t> decisions(geometry.block_symbols);
+    // Block-mean CIR-fit residual per row (observation domain), published as
+    // mLastBlockProbeError so the whole-burst policies read a live value on
+    // this path too (review finding; diagnostics only).
+    float block_fit_residual{};
+    float block_fit_rows{};
+
+    for (std::size_t frame = 0U; frame < frames; ++frame)
+    {
+        const auto frame_first = frame * (unknown + known);
+        const auto probe_first = frame_first + unknown;
+        const auto frame_phase = [&](std::size_t symbol) noexcept { return theta + frequency * (as_real(symbol) - as_real(frame_first)); };
+
+        // --- per-frame genie CIR from the probes (true references) ---
+        auto& even = mFitWorkspace.even_problem;
+        auto& odd = mFitWorkspace.odd_problem;
+        even.rows = 0U;
+        even.taps = layout.even_taps;
+        odd.rows = 0U;
+        odd.taps = layout.odd_taps;
+
+        for (std::size_t phase = 0U; phase < 2U; ++phase)
+        {
+            const auto is_even = phase == 0U;
+            auto& problem = is_even ? even : odd;
+            const auto first_lag = is_even ? layout.even_first_lag : layout.odd_first_lag;
+            const auto tap_count = is_even ? layout.even_taps : layout.odd_taps;
+
+            for (std::size_t symbol = probe_first; symbol < probe_first + known; ++symbol)
+            {
+                const auto position = to_offset(symbol);
+
+                if (position - first_lag >= to_offset(plan.transmitted_symbols))
+                {
+                    continue;
+                }
+
+                auto& row = problem.regressors[problem.rows];
+                auto source = position - first_lag;
+
+                for (std::size_t index = 0U; index < tap_count; ++index, --source)
+                {
+                    row[index] = reference_symbol(source);
+                }
+
+                const auto cursor_sample = symbol * 2U + 1U;
+                problem.observations[problem.rows] = is_even ? received_half_symbols[cursor_sample] * std::polar(1.0F, -frame_phase(symbol))
+                                                             : received_half_symbols[cursor_sample - 1U] * std::polar(1.0F, -(frame_phase(symbol) - 0.5F * frequency));
+                problem.weights[problem.rows] = 1.0F;
+                ++problem.rows;
+            }
+        }
+
+        for (std::size_t index = 0U; index < layout.even_taps; ++index)
+        {
+            even_prior[index] = mCirState.channel[cir_tap_index(layout, true, index)];
+        }
+
+        for (std::size_t index = 0U; index < layout.odd_taps; ++index)
+        {
+            odd_prior[index] = mCirState.channel[cir_tap_index(layout, false, index)];
+        }
+
+        float prior_power{};
+
+        for (std::size_t index = 0U; index < layout.support; ++index)
+        {
+            prior_power += std::norm(mCirState.channel[index]);
+        }
+
+        float weight_sum{};
+
+        for (std::size_t row = 0U; row < even.rows; ++row)
+        {
+            weight_sum += even.weights[row];
+        }
+
+        for (std::size_t row = 0U; row < odd.rows; ++row)
+        {
+            weight_sum += odd.weights[row];
+        }
+
+        const auto mean_row_weight = 0.5F * weight_sum;
+        const auto lambda = cir_ridge_lambda(mCirState.noise_variance, layout.support, prior_power, mean_row_weight);
+        const auto epsilon = 1.0e-3F * std::max(mean_row_weight, 1.0F);
+        float even_residual{};
+        float odd_residual{};
+        candidate_channel.fill(IQSample{});
+
+        if (cir_polyphase_solve(even, lambda, epsilon, even_prior, mFitWorkspace.scratch, even_taps, even_residual).is_ok() &&
+            cir_polyphase_solve(odd, lambda, epsilon, odd_prior, mFitWorkspace.scratch, odd_taps, odd_residual).is_ok())
+        {
+            const auto prune_threshold = 2.0F * mCirState.noise_variance / (mean_row_weight + lambda);
+
+            for (std::size_t index = 0U; index < layout.even_taps; ++index)
+            {
+                candidate_channel[cir_tap_index(layout, true, index)] = std::norm(even_taps[index]) < prune_threshold ? IQSample{} : even_taps[index];
+            }
+
+            for (std::size_t index = 0U; index < layout.odd_taps; ++index)
+            {
+                candidate_channel[cir_tap_index(layout, false, index)] = std::norm(odd_taps[index]) < prune_threshold ? IQSample{} : odd_taps[index];
+            }
+
+            block_fit_residual += even_residual + odd_residual;
+            block_fit_rows += as_real(even.rows + odd.rows);
+        }
+        else
+        {
+            candidate_channel = mCirState.channel;
+        }
+
+        // channel-column(0, tap) = c[tap - cursor + precursor]; matched filter reference.
+        const auto channel_column0 = [&](std::size_t tap) noexcept -> IQSample
+        {
+            const auto position = to_offset(tap) - to_offset(cursor) + to_offset(precursor);
+            return element_or(std::span<const IQSample>{candidate_channel.data(), support}, position);
+        };
+
+        // autocorrelation R[l] = sum_q conj(c[q]) c[q + 2l]
+        for (std::size_t lag = 0U; lag <= geometry.channel_memory; ++lag)
+        {
+            IQSample acc{};
+
+            for (std::size_t q = 0U; q + 2U * lag < support; ++q)
+            {
+                acc += std::conj(candidate_channel[q]) * candidate_channel[q + 2U * lag];
+            }
+
+            autocorrelation[lag] = acc;
+        }
+
+        // --- build the frame segment (leading previous-frame probes + data + probes) ---
+        const auto segment_first = frame_first >= lead ? frame_first - lead : 0U;
+        const auto segment_length = probe_first + known - segment_first;
+
+        for (std::size_t position = 0U; position < segment_length; ++position)
+        {
+            const auto symbol_index = segment_first + position;
+            make_equalizer_window(received_half_symbols, symbol_index, 2U, frame_phase(symbol_index), frequency, mEqualizer, window);
+            IQSample value{};
+
+            for (std::size_t tap = 0U; tap < feedforward_taps; ++tap)
+            {
+                value += window[tap] * std::conj(channel_column0(tap));
+            }
+
+            matched[position] = value;
+            // Known where the symbol is a probe (this frame's, or a previous frame's in the lead).
+            const bool is_probe = symbol_index >= probe_first || (symbol_index < frame_first);
+            known_index[position] = is_probe ? reference_tribits[symbol_index] : sequence_detector_no_symbol;
+        }
+
+        FixedCirChannel channel{};
+        channel.matched_filter_outputs = std::span<const IQSample>{matched.data(), segment_length};
+        channel.autocorrelation_taps = std::span<const IQSample>{autocorrelation};
+        channel.constellation = std::span<const IQSample>{constellation};
+        channel.known_index = std::span<const std::uint8_t>{known_index.data(), segment_length};
+
+        SequenceDetectorGeometry frame_geometry = geometry;
+        frame_geometry.block_symbols = segment_length;
+        SequenceDetectorScratch scratch{std::span<float>{metric}, std::span<std::uint8_t>{survivors}, std::span<std::uint8_t>{traceback}};
+        const auto status = detect_sequence(channel, frame_geometry, scratch, std::span<std::uint8_t>{decisions.data(), segment_length});
+
+        if (!status.is_ok())
+        {
+            return status;
+        }
+
+        // Diagnostic (env M110_MLSE_DEBUG): per-frame data-symbol errors vs reference, split
+        // early (first `memory` symbols, edge-sensitive) vs rest, plus |R[0]| and echo |R[echo]|,
+        // to localize a diversity failure (edge effect vs systematic z/R vs CIR quality).
+        if (mlse_debug_enabled())
+        {
+            std::size_t early_err = 0U;
+            std::size_t rest_err = 0U;
+
+            for (std::size_t symbol = 0U; symbol < unknown; ++symbol)
+            {
+                const auto position = frame_first + symbol - segment_first;
+
+                if (decisions[position] != reference_tribits[frame_first + symbol])
+                {
+                    (symbol < geometry.channel_memory ? early_err : rest_err) += 1U;
+                }
+            }
+
+            float echo_mag = 0.0F;
+
+            for (std::size_t lag = 1U; lag <= geometry.channel_memory; ++lag)
+            {
+                echo_mag = std::max(echo_mag, std::sqrt(std::norm(autocorrelation[lag])));
+            }
+
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,modernize-use-std-print): a debug dump in code the firmware also builds; std::print would pull the formatting library into it.
+            std::fprintf(stderr, "[mlse] frame=%zu K=%zu L=%zu seg=%zu early_err=%zu/%zu rest_err=%zu/%zu R0=%.3f Rmax_echo=%.3f\n", frame, geometry.state_symbols, geometry.channel_memory,
+                         segment_length, early_err, geometry.channel_memory, rest_err, unknown - geometry.channel_memory, static_cast<double>(std::sqrt(std::norm(autocorrelation[0]))),
+                         static_cast<double>(echo_mag));
+        }
+
+        // Emit the frame's data-symbol decisions as their constellation points.
+        for (std::size_t symbol = 0U; symbol < unknown; ++symbol)
+        {
+            const auto symbol_index = frame_first + symbol;
+            const auto position = symbol_index - segment_first;
+            equalized_symbols[symbol_index] = psk8_symbol(decisions[position]);
+        }
+
+        for (std::size_t symbol = 0U; symbol < known; ++symbol)
+        {
+            equalized_symbols[probe_first + symbol] = reference_symbol(to_offset(probe_first + symbol));
+        }
+
+        // --- carry the carrier + CIR to the next frame (mirrors the supervised path) ---
+        const auto anchor_symbol_b = as_real(probe_first) + 0.5F * as_real(known - 1U);
+        const auto interpolation_span = anchor_symbol_b - mCirState.anchor_symbol;
+        const auto theta_end = theta + frequency * as_real(unknown + known);
+        IQSample rotation{};
+
+        for (std::size_t index = 0U; index < support; ++index)
+        {
+            rotation += candidate_channel[index] * std::conj(mCirState.channel[index]);
+        }
+
+        if (std::norm(rotation) > 0.0F && interpolation_span > 0.0F)
+        {
+            const auto rotation_angle = std::arg(rotation);
+            auto frequency_step = 0.25F * rotation_angle / interpolation_span;
+            frequency_step = std::clamp(frequency_step, -5.0e-3F, 5.0e-3F);
+            const auto maximum = mCarrierTracker.maximum_frequency_radians_per_symbol();
+            frequency = std::clamp(frequency + frequency_step, -maximum, maximum);
+        }
+
+        mCirState.channel = candidate_channel;
+        mCirState.anchor_symbol = anchor_symbol_b;
+        mCarrierTracker.reset(theta_end, frequency);
+        theta = theta_end;
+    }
+
+    if (mlse_debug_enabled())
+    {
+        // What decode_body_block actually sees: hard-demap the emitted equalized symbols vs the
+        // true transmitted tribits. If this is ~0 but the payload is garbage, the fault is
+        // downstream (decode/descramble/block structure), not the detector.
+        std::size_t demap_err = 0U;
+
+        for (std::size_t k = 0U; k < plan.transmitted_symbols; ++k)
+        {
+            if (psk8_hard_demapper(equalized_symbols[k]) != reference_tribits[k])
+            {
+                ++demap_err;
+            }
+        }
+
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,modernize-use-std-print): as above.
+        std::fprintf(stderr, "[mlse] POST: hard-demap(equalized) vs transmitted mismatches = %zu / %zu\n", demap_err, plan.transmitted_symbols);
+    }
+
+    mCirState.anchor_symbol -= as_real(plan.transmitted_symbols);
+    mLastBlockProbeError = block_fit_rows > 0.0F ? block_fit_residual / block_fit_rows : mLastBlockProbeError;
+    note_block_tail_history(plan, reference_tribits);
+    return Status::success();
+}
+
+// Whole-burst bookkeeping shared by every 4800 block path: the block's last
+// frame ends in known probe symbols, which are the known history the in-walk
+// sequence detector starts the next block on. Pure copies, no arithmetic.
+void BodyAdaptiveReceiver::note_block_tail_history(const BodyBlockPlan& plan, BitSpan reference_tribits) noexcept
+{
+    const std::size_t known = plan.known_symbols_per_probe;
+
+    if (known == 0U || reference_tribits.size() < known)
+    {
+        return;
+    }
+
+    mSequenceHistoryLength = std::min<std::size_t>(known, mSequenceHistory.size());
+    const auto first = reference_tribits.size() - mSequenceHistoryLength;
+
+    for (std::size_t index = 0U; index < mSequenceHistoryLength; ++index)
+    {
+        mSequenceHistory[index] = reference_tribits[first + index];
+    }
+}
 #endif // M110_BODY_RECEIVER_CIR_ENGINE
 
 } // namespace modem::m110a

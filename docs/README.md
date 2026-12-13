@@ -1,9 +1,19 @@
 # Documentation
 
-## Start here
+## Current libraries
 
-[Start here](start-here.md): the map of the repository, a guided tour of the transmit
-chain, a reading order, and a look ahead at the receiver's next stage.
+- [M110A/B package](m110a/README.md): the complete serial-tone receive and transmit paths, build options and memory choices.
+- [2G ALE](../modem/m141/README.md): the word, coding, receiver, framing and station explainers.
+- [ALE usage reference](ale/usage.md): caller storage, streaming input, channel changes and station integration.
+- [Installed packages](ale/packages.md): CMake targets, installation and downstream examples.
+
+## Article reading order
+
+[Start here](start-here.md) introduces the published *Signal Path* series.
+The articles describe the code as each installment introduced it. Their
+examples and tests remain available; statements about a future receiver stage
+refer to that installment. Use the current library guides above when choosing
+an API for a new application.
 
 ## The series
 
@@ -20,7 +30,9 @@ HF Modem in Modern C++":
 
 - [The equalizer](articles/07-equalizer.md): how far behind the anchor the channel reaches, the window sized from that, training on the preamble, and two ways to undo the channel: the adaptive decision-feedback equalizer that follows it and the CIR-MMSE equalizer that measures it; what each does on the same recordings, and the third part on testing, the genie.
 
-The next article, soft demapping and the decoder, joins here when it publishes.
+The published series currently ends at the equalizer. The current library
+also includes soft demapping, decoding and complete receive orchestration;
+[M110A receive APIs](m110a/receive-api.md) document those entry points.
 
 ## Code-level walkthroughs
 
@@ -43,5 +55,5 @@ The unit tests in [`tests/front_end_tests.cpp`](../tests/front_end_tests.cpp) an
 [`tests/delay_spread_tests.cpp`](../tests/delay_spread_tests.cpp),
 [`tests/equalizer_tests.cpp`](../tests/equalizer_tests.cpp) and
 [`tests/equalizer_walkthrough_tests.cpp`](../tests/equalizer_walkthrough_tests.cpp) show each piece working, and
-[`tests/runner.cpp`](../tests/runner.cpp) runs the stages end to end. The rest of the
-receiver is declared in the headers and arrives with the receiver series.
+[`tests/runner.cpp`](../tests/runner.cpp) runs the article stages. The [current M110A guide](m110a/README.md)
+covers the complete receiver and its PCM-to-payload example.

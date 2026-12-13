@@ -23,20 +23,25 @@ WHY MODEL-BASED
 ---------------
 A ~20-symbol probe cannot converge a ~46-tap adaptive equalizer, but it OVER-
 determines the ~13-tap T-spaced channel. Estimate the channel (well-posed), then
-solve the equalizer (a linear-algebra step). Whether that beats adapting depends on
-the channel and the rate; Part 6 of the article series measures both.
+solve the equalizer (a linear-algebra step). This is why the receiver survives the
+5 ms two-path conformance rows.
 
 BUILD GATING (host vs embedded)
 -------------------------------
 These solvers are compiled into EVERY target, but nothing reaches them on an
-embedded build: the engine that calls them, the receiver's runtime-selectable
-cir_mmse (model-based) body equalizer, is host-only, gated by the
-M110_BODY_RECEIVER_CIR_ENGINE build option (default ON for native, OFF for
-embedded, which drops the ~14 KiB workspace). See receiver.hpp.
+embedded build. The engines that call them - the receiver's runtime-selectable
+cir_mmse (model-based) body equalizer and the whole-burst turbo engine
+(turbo_equalizer.cpp, itself #if M110_BODY_RECEIVER_CIR_ENGINE) - are host-only,
+gated by the M110_BODY_RECEIVER_CIR_ENGINE build option (default ON for native,
+OFF for embedded, which drops the ~14 KiB workspace). So on embedded these helpers
+are dead code behind a compiled-out caller; on host they are the shared numerical
+core of both the per-block receiver and the turbo path. See core/CMakeLists.txt
+and core/receiver.hpp.
 
 WHAT LIVES HERE
 ---------------
-  cir_cholesky_solve()                 Hermitian positive-definite linear solve.
+  cir_cholesky_solve()                 Hermitian positive-definite linear solve
+                                       (also used by turbo_equalizer's LMMSE step).
   make_cir_layout() / cir_tap_index()  T/2 CIR support + even/odd polyphase split.
   cir_polyphase_solve()                weighted RIDGE least squares -> one CIR
                                        sub-channel (leans on a prior + a ridge floor).
@@ -57,6 +62,10 @@ CONVENTIONS (must match ProbeDfe::output exactly)
 WORKED EXAMPLE / DEEP DIVE
 --------------------------
     modem/m110a/receiver-core-equalizer-explainer.md
+    modem/m110a/turbo-equalizer-and-burst-decoder-explainer.md  (the whole-burst caller:
+        its per-frame anchor noise scalar feeds cir_mmse_dfe_solve's
+        noise_variance_effective, and its opt-in tuning levers - probe_noise_tracking,
+        etc., default off, no shipped-decode change - are described by their option fields)
 ================================================================================
 */
 
@@ -84,13 +93,11 @@ constexpr float pivot_floor_fraction = 1.0e-7F; // Cholesky pivot floor as a fra
 // -----------------------------------------------------------------------------
 // cholesky_solve  (Hermitian positive-definite linear solve, in place)
 // -----------------------------------------------------------------------------
-// 50K view: Solve A x = b for a Hermitian PD matrix A; return false if A is not
+// Solve A x = b for a Hermitian PD matrix A; return false if A is not
 //   positive-definite so the caller can regularize and retry.
-// Detailed view: Lower Cholesky A = L*L^H, then forward + back substitution. Each
+// Lower Cholesky A = L*L^H, then forward + back substitution. Each
 //   diagonal pivot is guarded by pivot_floor. The public cir_cholesky_solve wraps
-//   this.
-// 5th-grade view: The standard fast, stable way to solve a symmetric set of
-//   equations, with a tripwire if they are secretly unsolvable.
+//   this; the turbo engine reuses it for its per-symbol LMMSE solve.
 // -----------------------------------------------------------------------------
 [[nodiscard]] bool cholesky_solve(std::span<IQSample> matrix, std::span<IQSample> rhs, std::size_t dimension, float pivot_floor) noexcept
 {
@@ -158,15 +165,13 @@ constexpr float pivot_floor_fraction = 1.0e-7F; // Cholesky pivot floor as a fra
 // -----------------------------------------------------------------------------
 // make_cir_layout / cir_tap_index
 // -----------------------------------------------------------------------------
-// 50K view: Define how one T/2 channel impulse response is laid out (precursor/
+// Define how one T/2 channel impulse response is laid out (precursor/
 //   postcursor around the cursor) and split into two T-spaced polyphase sub-
 //   channels; index between polyphase order and the assembled CIR.
-// Detailed view: postcursor = (ff>=32 ? 31 : 19) - precursor, so the long geometry
+// postcursor = (ff>=32 ? 31 : 19) - precursor, so the long geometry
 //   reaches a 5 ms echo (24 half-symbols) + shaping tails. The even/odd split lets
 //   each polyphase problem see WHITE noise (Nyquist: RRC autocorr = 0 at nonzero
-//   even lags). Shared identically by the preamble fit and the block walk.
-// 5th-grade view: Decide how long a "map of the canyon echoes" to keep, and how to
-//   read its odd and even samples.
+//   even lags). Shared identically by the preamble fit, block walk, and turbo engine.
 // -----------------------------------------------------------------------------
 CirLayout make_cir_layout(std::size_t feedforward_taps, std::size_t precursor) noexcept
 {
@@ -202,14 +207,12 @@ Status cir_cholesky_solve(std::span<IQSample> matrix, std::span<IQSample> rhs, s
 // -----------------------------------------------------------------------------
 // raised_cosine_autocorrelation_half_lag
 // -----------------------------------------------------------------------------
-// 50K view: The autocorrelation of the receive matched filter (RRC*RRC, rolloff
+// The autocorrelation of the receive matched filter (RRC*RRC, rolloff
 //   0.25) at a half-symbol lag - the SHAPE of the noise correlation in the T/2
 //   stream.
-// Detailed view: 1 at lag 0, exactly 0 at nonzero EVEN lags (Nyquist), the raised-
+// 1 at lag 0, exactly 0 at nonzero EVEN lags (Nyquist), the raised-
 //   cosine value at ODD lags. The T/2 stream is band-limited, so its noise is
 //   COLOURED; cir_mmse_dfe_solve needs this covariance to be correct.
-// 5th-grade view: How much the wind-noise at one half-beat looks like the
-//   wind-noise a half-beat later.
 // -----------------------------------------------------------------------------
 float raised_cosine_autocorrelation_half_lag(std::size_t half_symbol_lag) noexcept
 {
@@ -243,18 +246,16 @@ float raised_cosine_autocorrelation_half_lag(std::size_t half_symbol_lag) noexce
 // -----------------------------------------------------------------------------
 // cir_polyphase_solve  (weighted ridge least squares -> one CIR sub-channel)
 // -----------------------------------------------------------------------------
-// 50K view: Estimate one polyphase sub-channel of the CIR, leaning on a prior (the
+// Estimate one polyphase sub-channel of the CIR, leaning on a prior (the
 //   preamble estimate) and a small ridge floor.
-// Detailed view: minimize sum_s w_s|x_s - r_s^T g|^2 + lambda|g - prior|^2 +
+// minimize sum_s w_s|x_s - r_s^T g|^2 + lambda|g - prior|^2 +
 //   epsilon|g|^2. Builds the weighted Hermitian normal equations, Cholesky-solves,
 //   returns taps + post-solve weighted residual energy (a fit-quality number).
 //   lambda pulls toward the prior (temporal continuity across anchors); epsilon
 //   guarantees invertibility.
-// 5th-grade view: Fit the canyon map to what you measured, but don't stray far from
-//   the map you already had, and never let the fit go crazy.
 // -----------------------------------------------------------------------------
-Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, float epsilon, std::span<const IQSample> prior, CirSolveScratch& scratch, std::span<IQSample> taps,
-                           float& residual_energy) noexcept
+Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, float epsilon, std::span<const IQSample> prior, CirSolveScratch& scratch, std::span<IQSample> taps, float& residual_energy,
+                           std::span<const float> diagonal_augment) noexcept
 {
     const auto dimension = problem.taps;
 
@@ -298,6 +299,13 @@ Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, flo
     {
         matrix[i * dimension + i] += IQSample{lambda + epsilon, 0.0F};
 
+        // Errors-in-variables covariance term: sum_s w_s v_{s,i} completes the
+        // expected normal matrix E[X^H X] = E[X]^H E[X] + Cov (empty = off).
+        if (i < diagonal_augment.size())
+        {
+            matrix[i * dimension + i] += IQSample{diagonal_augment[i], 0.0F};
+        }
+
         for (std::size_t j = 0U; j < i; ++j)
         {
             matrix[i * dimension + j] = std::conj(matrix[j * dimension + i]);
@@ -330,9 +338,9 @@ Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, flo
 // -----------------------------------------------------------------------------
 // cir_mmse_dfe_solve  (SOLVE the finite-length MMSE-DFE from the CIR)
 // -----------------------------------------------------------------------------
-// 50K view: Given the measured T/2 CIR, compute the optimal feed-forward + feedback
+// Given the measured T/2 CIR, compute the optimal feed-forward + feedback
 //   taps in one solve (with a regularization retry ladder).
-// Detailed view: R = sum_{lag not in [1..fb]} h_lag h_lag^H + N0*Gamma + jitter*I,
+// R = sum_{lag not in [1..fb]} h_lag h_lag^H + N0*Gamma + jitter*I,
 //   where h_lag[t] = c[t - cursor + 2*lag + precursor], Gamma is the RRC noise
 //   autocorrelation. Cursor lag 0 kept (MMSE, not zero-forcing); lags 1..fb dropped
 //   (feedback cancels them); lags beyond fb stay as interference. Solve R*conj(w)=h0
@@ -340,11 +348,15 @@ Status cir_polyphase_solve(const CirPolyphaseProblem& problem, float lambda, flo
 //   LOAD-BEARING (signal + band-limited noise share the out-of-band nullspace);
 //   retry up to 4x with 10x jitter on a pivot collapse.
 // Noise term: noise_variance_effective is the caller's N0 scalar; it sets how much
-//   the solve trusts the channel vs. the noise (the MMSE/zero-forcing balance).
-// 5th-grade view: From the canyon map, calculate the single best ear-setup and
-//   echo-memory in one shot, with a stabilizer so the math never divides by ~zero.
+//   the solve trusts the channel vs. the noise (the MMSE/zero-forcing balance). The
+//   turbo caller seeds this per-frame anchor scalar from the preamble and can
+//   optionally raise it toward the measured per-frame probe residual via the
+//   default-off probe_noise_tracking lever (raise-only, so it cannot trigger the
+//   zero-forcing collapse the seed-noise hold guards) - see the turbo reference in
+//   the banner. That lever, like the others, does not change the shipped decode.
 // -----------------------------------------------------------------------------
-Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& geometry, float noise_variance_effective, CirSolveScratch& scratch, std::span<IQSample> feedforward,
+template <std::size_t Capacity>
+Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& geometry, float noise_variance_effective, CirSolveScratchT<Capacity>& scratch, std::span<IQSample> feedforward,
                           std::span<IQSample> feedback) noexcept
 {
     // #lizard forgives: the host-only CIR-MMSE engine (M110_BODY_RECEIVER_CIR_ENGINE) is outside
@@ -352,8 +364,8 @@ Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& 
     const auto taps = geometry.feedforward_taps;
     const auto support = geometry.precursor_taps + geometry.postcursor_taps + 1U;
 
-    if (taps == 0U || taps > cir_maximum_taps || geometry.cursor >= taps || support > cir_maximum_taps || cir.size() < support || feedforward.size() < taps ||
-        feedback.size() < geometry.feedback_taps || noise_variance_effective <= 0.0F)
+    if (taps == 0U || taps > Capacity || geometry.cursor >= taps || support > 2U * Capacity || cir.size() < support || feedforward.size() < taps || feedback.size() < geometry.feedback_taps ||
+        noise_variance_effective <= 0.0F)
     {
         return {StatusCode::invalid_argument, "CIR MMSE geometry is invalid"};
     }
@@ -382,7 +394,7 @@ Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& 
     // component is set by estimation noise divided by an arbitrarily small
     // eigenvalue - measured as consecutive anchors' taps differing by 100-200%
     // over a nearly static channel, which destroys the tap interpolation the
-    // data symbols rely on. Two percent of the mean diagonal pins that
+    // data symbols rely on. Two percent of the mean diagonal keeps that
     // component consistently near zero at a ~0.1 dB in-band MSE cost. The
     // retry ladder still rebuilds with ten times the floor on a pivot
     // collapse, bounded attempts.
@@ -481,5 +493,7 @@ Status cir_mmse_dfe_solve(std::span<const IQSample> cir, const CirMmseGeometry& 
 
     return {StatusCode::internal_error, "CIR MMSE system lost positive definiteness"};
 }
+
+template Status cir_mmse_dfe_solve<32U>(std::span<const IQSample>, const CirMmseGeometry&, float, CirSolveScratchT<32U>&, std::span<IQSample>, std::span<IQSample>) noexcept;
 
 } // namespace modem::common

@@ -31,21 +31,19 @@ THE DFE EQUATION (shared with cir_mmse_dfe_solve)
   z = sum_t w[t]*window[t]  -  sum_j b[j]*decision[k-1-j]
   - feed-forward w acts on received T/2 samples: cleans precursor ISI + noise.
   - feedback b acts on PAST DECISIONS: cancels the postcursor echo they leave, with
-    no noise enhancement (those symbols are already decided).
+    no noise enhancement (those symbols have known values).
   Plain complex products; w is stored conjugated so sum(w*window) == u^H window.
 
 ADAPTIVE vs MODEL-BASED (why both exist)
 ----------------------------------------
-The adaptive path follows the channel: every probe symbol, and every data decision
-that passes a reliability test, moves the taps a small step. The model-based path
-(cir_equalizer.cpp) measures the channel from each probe and solves the filter.
-Neither wins everywhere: on the standard's two-path channels the model-based path
-does better at 2400 bps and the adaptive one at 600 bps and below (Part 6 of the
-article series measures both). NLMS is the receiver's adaptation; RLS (converges
-in ~2x the tap count) is kept as an option the receiver does not select.
-Build note: the model-based path is host-only (gated by
-M110_BODY_RECEIVER_CIR_ENGINE, default ON native / OFF embedded); this adaptive
-file compiles in every target, so on embedded it is the only body equalizer.
+A ~20-symbol probe CANNOT converge a ~46-tap adaptive equalizer, but it
+OVERDETERMINES the ~13-tap channel. So on fast-fading dispersive HF the model-based
+path (cir_equalizer.cpp) is stronger; this adaptive path is the baseline/seed and
+the RLS mode (converges in ~2x the tap count) for cases where adaptation suffices.
+Build note: the model-based path and the whole-burst turbo engine are host-only
+(gated by M110_BODY_RECEIVER_CIR_ENGINE, default ON native / OFF embedded); this
+adaptive file compiles in every target, so on embedded it is the only body
+equalizer available.
 
 WORKED EXAMPLE / DEEP DIVE
 --------------------------
