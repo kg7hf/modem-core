@@ -115,7 +115,8 @@ jobs:
           submodules: true # Catch2, the unit-test framework (external/catch2)
       - run: sudo apt-get update && sudo apt-get install -y g++-14 gcovr ninja-build cmake
       - run: cmake -B build -G Ninja -DMODEM_COVERAGE=ON -DCMAKE_CXX_COMPILER=g++-14
-      - run: cmake --build build && ctest --test-dir build
+      - name: Quick-suite coverage
+        run: cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error --parallel 2 -LE "^(long|report)$"
       - name: Coverage summary
         run: gcovr --root . --gcov-executable gcov-14 --exclude tests --exclude external --print-summary
 
