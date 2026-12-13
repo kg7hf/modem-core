@@ -14,6 +14,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(MODEM_WERROR      "Treat warnings as errors"                       OFF)
 option(MODEM_CLANG_TIDY  "Run clang-tidy during the build (.clang-tidy)"  OFF)
 option(MODEM_COVERAGE    "Instrument for gcov / llvm-cov coverage"        OFF)
+# Keep detailed source-line audits at O0; routine coverage uses O1.
+# Compare coverage reports only at the same optimization level.
+set(MODEM_COVERAGE_OPTIMIZATION "0" CACHE STRING "Coverage optimization: 0 for source-line audits, 1 for routine coverage")
+set_property(CACHE MODEM_COVERAGE_OPTIMIZATION PROPERTY STRINGS "0" "1")
+if(MODEM_COVERAGE AND NOT MODEM_COVERAGE_OPTIMIZATION MATCHES "^(0|1)$")
+    message(FATAL_ERROR "MODEM_COVERAGE_OPTIMIZATION must be 0 or 1")
+endif()
 option(MODEM_STACK_USAGE "Emit -fstack-usage .su reports (bounded stack)" OFF)
 option(MODEM_BUILD_TESTS "Build the Catch2 unit tests (needs the external/catch2 submodule)" ON)
 
@@ -243,7 +250,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(${target} PRIVATE -Werror)
         endif()
         if(MODEM_COVERAGE)
-            target_compile_options(${target} PRIVATE --coverage -O0 -g)
+            target_compile_options(${target} PRIVATE --coverage -fprofile-update=atomic -O${MODEM_COVERAGE_OPTIMIZATION} -g)
             target_link_options(${target} PRIVATE --coverage)
         endif()
         # The stack bound is a claim about the modem library and tx_demo; the bench and its

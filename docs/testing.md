@@ -103,10 +103,15 @@ PRs run quick tests with GCC and Clang, the Docker article suite, and the existi
 quality checks. Pushes to main run full tests with both compilers. Actions' CI
 workflow also has a **Run workflow** suite selector for manual runs on a branch.
 The Docker article check still runs independently of that selector.
-Coverage instruments the quick suite: it excludes the `long` and `report` labels,
+Coverage instruments the quick suite at `-O1`: it excludes the `long` and `report` labels,
 runs with two workers, and fails on an empty selection. This keeps the
-unoptimized coverage run separate from the full Release suite; main and manual
+instrumented coverage run separate from the full Release suite; main and manual
 full-suite runs still include those long and reporting tests.
+The instrumentation uses atomic profile counters because decoder workers share
+instrumented functions. For a detailed source-line audit, configure a separate
+build with `-DMODEM_COVERAGE=ON -DMODEM_COVERAGE_OPTIMIZATION=0` (the default).
+Use `MODEM_COVERAGE_OPTIMIZATION=1` for the routine CI profile. Only `0` and `1`
+are accepted; compare coverage measurements only at the same optimization level.
 All jobs use standard GitHub-hosted Ubuntu runners with a read-only token.
 There are no personal runners, private dependencies, uploaded build/WAV artifacts
 or persistent Actions caches in this workflow. Results appear in job logs and

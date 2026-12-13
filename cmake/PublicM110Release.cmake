@@ -23,7 +23,7 @@ endforeach()
 
 function(m110_release_options target)
     if(MODEM_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(${target} PRIVATE --coverage -O0 -g)
+        target_compile_options(${target} PRIVATE --coverage -fprofile-update=atomic -O${MODEM_COVERAGE_OPTIMIZATION} -g)
         target_link_options(${target} PRIVATE --coverage)
     endif()
 endfunction()
