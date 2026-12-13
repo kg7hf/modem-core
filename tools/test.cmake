@@ -25,6 +25,13 @@ set(article OFF)
 if(NOT SUITE STREQUAL "quick")
     set(article ON)
 endif()
+set(receiver_features)
+set(cw_reference OFF)
+if(SUITE STREQUAL "full")
+    set(cw_reference ON)
+    list(APPEND receiver_features -DM110_BODY_RECEIVER_CIR_ENGINE=ON
+        -DM110_CW_TONE_CANCELLER=ON -DM110_RECEIVE_BAND_LIMIT=ON)
+endif()
 set(compiler)
 if(DEFINED CXX)
     list(APPEND compiler "-DCMAKE_CXX_COMPILER=${CXX}")
@@ -38,7 +45,8 @@ endfunction()
 message(STATUS "Contributor suite: ${SUITE}; article data: ${article}; workers: ${JOBS}")
 run("${CMAKE_COMMAND}" -S "${source}" -B "${BUILD_DIR}" -G Ninja
     -DCMAKE_BUILD_TYPE=Release -DMODEM_WERROR=ON -DMODEM_BUILD_TESTS=ON
-    "-DMODEM_ARTICLE_DATA=${article}" ${compiler})
+    "-DMODEM_ARTICLE_DATA=${article}" "-DMODEM_CW_REFERENCE_TESTS=${cw_reference}"
+    "-DMODEM_CW_REFERENCE_DATA=${MODEM_CW_REFERENCE_DATA}" ${receiver_features} ${compiler})
 run("${CMAKE_COMMAND}" --build "${BUILD_DIR}" --parallel "${JOBS}")
 set(selection)
 if(SUITE STREQUAL "quick")

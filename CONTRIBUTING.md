@@ -42,7 +42,7 @@ through the code), then:
 - **Run:** the *Run tx_demo* task runs `tx_demo Hi` and writes `tx_out.wav` into the
   build folder. *Run front_end_demo*, *Run acquisition_demo*, *Run first_path_demo* and *Run equalizer_demo* print
   every number in Parts 3 to 6, step by step (the last two on the article's recordings), and *Run the transmit-chain walkthrough* every number in
-  Part 2, each in its article's order. *Run runner* runs every stage so far on the
+  Part 2, each in its article's order. *Run runner* runs the article stages on the
   walkthrough's line.
 - **Debug:** F5 with *tx_demo (gdb)* stops at the top of `main()` in `tests/tx_demo.cpp`;
   step down into the transmit chain from there. *front_end_demo (gdb)* does the same for
@@ -89,7 +89,7 @@ or a standalone tool. CI turns them on.
 | Each stage does what its article says | the Catch2 unit tests (`tests/transmit_chain_tests.cpp`, `tests/front_end_tests.cpp`, `tests/acquisition_tests.cpp`, `tests/first_path_tests.cpp`, `tests/delay_spread_tests.cpp`, `tests/equalizer_tests.cpp`, `tests/equalizer_walkthrough_tests.cpp`, `tests/runner_tests.cpp`, `tests/common/units_tests.cpp`) | `ctest --test-dir build` |
 | Consistent style, not argued in review | clang-format 19 (versions format differently, so CI uses one fixed version) | `clang-format --dry-run --Werror $(find modem tests -name '*.?pp')` |
 | Follows the C++ Core Guidelines | clang-tidy 19 (`.clang-tidy`) | `cmake -B build -DMODEM_CLANG_TIDY=ON && cmake --build build` |
-| Stays simple (avg complexity under six) | lizard | `lizard modem -l cpp --CCN 25` |
+| No new or worsened complexity debt | Lizard 1.24.0 and the reviewed function baseline | `python tools/check_complexity.py` |
 | Is tested | gcov / gcovr | `cmake -B build -DMODEM_COVERAGE=ON && cmake --build build && ctest --test-dir build && gcovr --root . --exclude tests --exclude external` |
 | Bounded, known stack | `-fstack-usage` | `cmake -B build -DMODEM_STACK_USAGE=ON -DM110_BODY_RECEIVER_CIR_ENGINE=OFF && cmake --build build && python tools/check_stack_usage.py build 4096` |
 
@@ -109,16 +109,20 @@ transmit pulse come from tables and the build forbids fused multiply-add, so the
 audio does not depend on the optimizer or the math library: the whole audio is the same
 bits on Windows and Linux, with GCC and Clang (a test checks it). The receiver's matched
 filter is still designed with the library's cosine when it starts. Real
-target-cycle profiling belongs on the hardware and arrives with
-the full modem; the hooks are set up here so it is not a retrofit later.
+target-cycle profiling belongs on the application's selected board and
+configuration. These host checks do not measure its execution budget.
 
 ## Before you push
 
 - `clang-format` clean, `-DMODEM_WERROR=ON` build clean, `ctest` green.
-- New functions should keep clear of the complexity ceiling; the few that run high
-  are the genuinely hard kernels, not a license to add more.
+- New functions must stay at or below CCN 25. The [complexity policy](docs/complexity.md)
+  lists 13 deferred functions with individual limits; they are maintenance debt,
+  not a higher threshold for other code.
 - The CIR-MMSE equalizer engine is host-only (`M110_BODY_RECEIVER_CIR_ENGINE`, on by default
   for the PC build). It is outside the embedded gates: the stack check builds without it, and
-  its three large functions carry `#lizard forgives`. Nothing else may.
-- The receiver functions that are only declared in the headers are intentionally
-  unimplemented; they arrive with the receiver series. Do not stub them here.
+  its three existing exceptions are explicit in the gate. Additional `#lizard`
+  annotations cannot exempt other functions.
+- The complete M110A receiver and 2G ALE library are implemented. Update the
+  relevant [M110A](docs/m110a/README.md) or [ALE](docs/ale/usage.md) reference
+  when changing a public contract. Historical articles retain their original
+  scope; current behavior belongs in the package guides and API references.

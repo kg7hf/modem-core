@@ -97,11 +97,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: pipx install lizard==1.24.0
-      # One command reports every function and fails only above the CCN 25 gate
-      # (lizard's default threshold is 15, and its exit code follows the threshold).
-      - name: Report and gate at CCN 25
-        run: lizard modem -l cpp --CCN 25
+      - name: Install pinned complexity analyzer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-complexity"
+          "$RUNNER_TEMP/public-complexity/bin/python" -m pip install --disable-pip-version-check lizard==1.24.0
+      - name: Test complexity policy
+        run: '"$RUNNER_TEMP/public-complexity/bin/python" tests/policy/test_public_complexity.py'
+      - name: Gate new and worsened complexity
+        run: '"$RUNNER_TEMP/public-complexity/bin/python" tools/check_complexity.py'
 
   coverage:
     name: coverage (gcov)
@@ -111,8 +114,9 @@ jobs:
         with:
           submodules: true # Catch2, the unit-test framework (external/catch2)
       - run: sudo apt-get update && sudo apt-get install -y g++-14 gcovr ninja-build cmake
-      - run: cmake -B build -G Ninja -DMODEM_COVERAGE=ON -DCMAKE_CXX_COMPILER=g++-14
-      - run: cmake --build build && ctest --test-dir build
+      - run: cmake -B build -G Ninja -DMODEM_COVERAGE=ON -DMODEM_COVERAGE_OPTIMIZATION=1 -DCMAKE_CXX_COMPILER=g++-14
+      - name: Quick-suite coverage
+        run: cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error --parallel 2 -LE "^(long|report)$"
       - name: Coverage summary
         run: gcovr --root . --gcov-executable gcov-14 --exclude tests --exclude external --print-summary
 

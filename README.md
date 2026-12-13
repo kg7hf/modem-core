@@ -1,114 +1,69 @@
 # modem-core
 
-[![CI](https://github.com/kg7hf/modem-core/actions/workflows/ci.yml/badge.svg)](https://github.com/kg7hf/modem-core/actions/workflows/ci.yml)
+Portable C++23 signal processing for 188-110A/B serial-tone modems and 2G ALE.
+The libraries provide waveform generation, receive processing and protocol
+logic. Applications supply audio, clocks, radio control and operating-system
+integration.
 
-[Contributor testing: native, Docker and release data](docs/testing.md) ·
-[Contributing a change](CONTRIBUTING.md)
+This repository contains the code published with the *Signal Path* articles,
+the complete M110A transmit and receive implementation, and a separate 2G ALE
+library. The published articles and their examples remain available. Articles
+describe the code at the time they were written; the package guides describe
+the current APIs.
 
-A real, standards-compliant **MIL-STD-188-110A/B serial-tone HF modem** written in
-modern C++ (C++23), small enough to cross-compile onto a microcontroller. This
-repository is the **transmit side** and the first stages of the **receiver**, published
-as the companion code to the *Signal Path* article series, "Building a MIL-STD-188-110
-HF Modem in Modern C++."
+## Choose a starting point
 
-It is the easy half: deterministic, fully specified by the standard, and the
-reference the receiver is measured against. A transmitter that another vendor's
-modem can decode is where building a receiver starts.
+- [M110A/B package and receive paths](docs/m110a/README.md)
+- [2G ALE architecture and usage](modem/m141/README.md)
+- [Build, install and link the packages](docs/ale/packages.md)
+- [The published Signal Path articles](docs/README.md)
+- [Contributor testing](docs/testing.md) and [contributing](CONTRIBUTING.md)
 
-## What's here
+The libraries share Common once. An application can link M110A, M141 or both.
+The package excludes other private 110 waveform families and 3G/4G ALE.
+RadioControl is a separate dependency for applications that operate a radio;
+offline waveform generation and decoding do not need it.
 
-The complete transmit chain for the serial-tone body waveform, from user octets to
-an 1800 Hz, 2400 symbol/second passband signal:
+## Build and test
 
-- **Framing and planning** (`m110a/transmitter`, `m110a/body_waveform`): size the
-  whole burst up front, allocate nothing on the signal path.
-- **FEC** (`common/fec/convolutional_k7`): the K=7, rate-1/2 convolutional encoder
-  (generators 133/171 octal), plus the repetition and tail-biting variants.
-- **Interleaving** (`m110a/interleaver`): the 0.6 s and 4.8 s block interleavers.
-- **Scrambling and mapping** (`m110a/scrambler`, `m110a/demapper`): the body
-  randomizer and the 8-PSK / QPSK / BPSK Gray constellation.
-- **Modulation** (`m110a/body_waveform`, `common/dsp/timing_recovery`): the
-  square-root raised-cosine pulse shaping and the 1800 Hz up-conversion.
+Use a C++23 compiler and CMake 3.25 or newer. The article examples use
+`std::print`; GCC 14 needs its supplementary `stdc++exp` library, which
+the configure step checks. Catch2 is a public test dependency.
 
-And the first stages of the receiver:
-
-- **The audio front end** (`m110a/body_audio_stream_frontend`): mixes the audio down
-  from 1800 Hz, runs the root-raised-cosine matched filter, and finds and tracks each
-  symbol's sampling instant, in audio blocks of any size, with a phase search that frees a
-  loop hung between the peaks and a rate integrator that learns the clock offset.
-- **Acquisition** (`m110a/synchronization`): finds a burst in noise by its preamble,
-  measures the carrier offset, reads the mode and the countdown, works out where the data
-  begins, and anchors on the first path of a burst that arrives by two, not the strongest.
-- **Carrier tracking** (`common/dsp/timing_recovery`): the second-order loop that
-  removes a carrier phase and frequency offset.
-- **The test bench** (`tests/`): Catch2 unit tests that run the real transmitter's
-  signals through the receive stages, each one small enough to step through, and the
-  runner, which runs every stage so far end to end on your own message or a WAV file.
-  Part 5's walkthrough runs on recordings published with the repository as a release
-  (configure with `-DMODEM_ARTICLE_DATA=ON`).
-
-The main stages have a detailed `*-explainer.md` next to their source; [docs/](docs/)
-lists them.
-
-## Documentation
-
-New here? Start with [docs/start-here.md](docs/start-here.md): the big picture, a
-guided tour of the transmit chain, and a reading order. [docs/](docs/) also holds the
-article series this code accompanies and links to the per-stage code walkthroughs.
-
-## Build and run
-
-Requires a C++23 compiler (GCC 14+, Clang 19+) and CMake 3.25+. Catch2, the
-unit-test framework, is a git submodule in `external/catch2`, so clone with it:
-
-```bash
-git clone --recurse-submodules https://github.com/kg7hf/modem-core.git
-cd modem-core
-cmake -B build
-cmake --build build
-./build/tx_demo "Hi"      # prints the walkthrough values, writes tx_out.wav
-ctest --test-dir build    # the golden tests and the unit tests
-./build/transmit_chain_tests "[walkthrough]" --order decl   # every number in Part 2
-./build/front_end_demo                                      # Part 3, step by step
-./build/acquisition_demo                                    # Part 4, step by step
-./build/first_path_demo                                     # Part 5, on the article's recordings (-DMODEM_ARTICLE_DATA=ON)
-./build/equalizer_demo                                      # Part 6, on the same recordings
-./build/equalizer_compare                                   # Part 6, the two equalizers on the same bursts
-./build/runner "Hi" --snr 10 --carrier 37                   # every stage so far, on your message
+```sh
+git submodule update --init external/catch2
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMODEM_WERROR=ON
+cmake --build build --config Release --parallel 2
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-In a clone made without `--recurse-submodules`, run `git submodule update --init`
-once. To build only the modem and `tx_demo`, configure with `-DMODEM_BUILD_TESTS=OFF`.
+If you have the source without Git history, point `MODEM_CATCH2_SOURCE_DIR`
+at a Catch2 v3.16.0 checkout. Article recording tests require the separate
+MODEM_ARTICLE_DATA option and its recording package. A normal build does not
+download those recordings.
 
-Prefer an editor? Open the folder in VS Code: the CMake presets, build and run tasks,
-and debug configurations for `tx_demo`, `front_end_demo`, `acquisition_demo`, `first_path_demo`, `equalizer_demo`, the runner and
-the transmit-chain tests are included, and the Testing panel lists every unit test to run or debug (see
-[CONTRIBUTING.md](CONTRIBUTING.md#vs-code)).
+## Installed libraries
 
-`tx_demo` walks the message through the 600 bps long-interleave mode ("600L"),
-prints the intermediate values the transmit-chain article steps through, and
-renders the whole burst to a 48 kHz WAV you can listen to.
+```cmake
+find_package(ModemCore 0.3 CONFIG REQUIRED COMPONENTS M110A M141)
+target_link_libraries(application PRIVATE Modem::M110A Modem::M141)
+```
 
-## Quality
+Use compatible compiler, architecture and runtime settings when building the
+package and application. The installed targets carry their public layout
+definitions. They do not provide a stable cross-compiler binary ABI.
 
-CI builds on GCC and Clang (warnings-as-errors), runs golden tests that check every
-transmitted symbol and every sample of the audio, and the receiver's unit
-tests, and checks formatting (clang-format), the C++ Core Guidelines (clang-tidy), cyclomatic
-complexity (lizard), coverage (gcov), and bounded stack usage (`-fstack-usage`).
-Each gate backs a claim the articles make. See [CONTRIBUTING.md](CONTRIBUTING.md)
-to run any of them locally.
+## Validation limits
 
-## What's coming
-
-The receiver is the hard half, and it is its own series; the audio front end and
-acquisition, the earliest-path anchor and the equalizer are its first stages. You will find the rest of the receiver **declared** in
-the headers here (the Viterbi decoder, the soft demapper, the block decoder) with their
-design notes intact, but not yet implemented; they arrive with the receiver articles,
-which cover soft demapping and the decoder next. This
-repository grows with the series, and so does the runner: each article adds its stage.
+The included tests cover algorithm behavior, generated signals, state
+transitions and package integration. Their results do not establish complete
+standards conformance, an MCU execution budget or RF performance on an
+unmeasured channel. The family guides distinguish bounded embedded paths from
+hosted receive paths that require larger buffers or more processing.
 
 ## License
 
-GPL-3.0-or-later. See [COPYING](COPYING).
+GPL-3.0-or-later. See [COPYING](COPYING). Third-party dependencies retain their
+own notices.
 
 Copyright (C) 2026 Paul R. Decker (KG7HF).

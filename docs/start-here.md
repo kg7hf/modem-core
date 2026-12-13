@@ -1,11 +1,14 @@
 # Start here
 
-This repository is the transmit side of a MIL-STD-188-110A/B serial-tone HF modem
-(everything between a message and the audio a radio puts on the air) and the first
-stages of its receiver: the front end, acquisition and the earliest-path anchor. This page is the map. It shows the big picture, walks the
-transmit chain in the order the data flows, lists which file does what, and suggests a
-reading order. It closes with the receive side so far and a look ahead at the next
-stage.
+This repository contains a complete serial-tone modem transmit and receive
+path and a separate 2G Automatic Link Establishment (ALE) library. Applications
+provide the audio devices, radio control and scheduling.
+
+This page follows the serial-tone article series: the signal path, source files
+and a reading order. For integration, use the current [M110A package guide](m110a/README.md)
+and [receive API reference](m110a/receive-api.md). For the 2G station, begin with
+[the ALE architecture and usage guide](ale/README.md). Historical articles
+describe the stages available when they were written.
 
 The worked example throughout the series is 600 bps with the long interleaver ("600L").
 [`tests/tx_demo.cpp`](../tests/tx_demo.cpp) walks a short message through that mode and
@@ -72,7 +75,7 @@ rate and interleaver setting looks like, and the shared vocabulary in
 
 ## Module map
 
-What ships today, and where each piece is explained.
+The modules and where each piece is explained.
 
 | Stage or role | Source, under `modem/` | Explained in |
 |---|---|---|
@@ -104,16 +107,18 @@ and [`tests/front_end_tests.cpp`](../tests/front_end_tests.cpp), and acquisition
 [`tests/equalizer_walkthrough_tests.cpp`](../tests/equalizer_walkthrough_tests.cpp), on the same recordings; each pair shares the
 walkthrough steps in [`tests/walkthrough/`](../tests/walkthrough/) and the test bench in
 [`tests/support/`](../tests/support/). The runner, [`tests/runner.cpp`](../tests/runner.cpp),
-runs every stage so far end to end on your own message or a WAV file; its tests are
+runs the article stages on your own message or a WAV file; its tests are
 [`tests/runner_tests.cpp`](../tests/runner_tests.cpp).
 [CONTRIBUTING](../CONTRIBUTING.md) covers the quality gates. Where the standard left a
 decision to the implementer, the call made is recorded in
 [standard interpretations](../modem/m110a/standard-interpretations.md).
 
-The headers also declare the rest of the receiver's functions (the demappers, the
-deinterleavers, the Viterbi decoders, the body decoder, and a whole-buffer matched filter
-and timing loop) with their design notes. They are not implemented yet; they arrive with
-the receiver articles.
+The receive chain continues through soft demapping, deinterleaving, Viterbi
+decoding and payload recovery. These stages are implemented. The
+[receive API guide](m110a/receive-api.md) explains the streaming and buffered
+entry points, workspace ownership, completion and failure handling. The
+[installed roundtrip example](../examples/m110a-roundtrip/main.cpp) renders PCM
+and checks the recovered payload through the installed library.
 
 ## Reading order
 
@@ -154,12 +159,13 @@ debugging, and notes for maintainers.
 Then do what the [transmit-chain article](articles/03-transmit-chain.md) asks: open the
 standard beside the code and check the numbers yourself.
 
-## The receive side so far, and next: soft demapping and the decoder
+## The receive chain
 
-The transmitter is the easy half; everything about its signal is known in advance. The
-receiver starts with none of that. Here is the receive chain at the level the
-introduction describes it. The front end, acquisition, the earliest-path anchor, the delay-spread
-estimate and the equalizer are here now; soft demapping and the decoder are next.
+The transmitter starts with a known message and mode. The receiver must find
+the signal, determine its mode, track the channel and recover the message. The
+chain below includes the front end, acquisition, earliest-path anchor,
+equalization, soft demapping and decoder. All these stages are implemented;
+the article labels give their place in the teaching sequence.
 
 ```mermaid
 flowchart TD
@@ -173,8 +179,6 @@ flowchart TD
   G --> H["Repetition combine (300 / 150 bps)"]
   H --> I["FEC decode: continuous Viterbi / SISO (turbo)"]
   I --> J["EOM search + framing -> payload octets"]
-  classDef next stroke-width:3px;
-  class D,E next;
 ```
 
 The [audio front end article](articles/04-audio-front-end.md) covers the first stage.
@@ -189,8 +193,8 @@ the countdown, and works out where the body starts; the front end gained a phase
 and a rate integrator for the clock. On one path that is the whole story. The
 [first path article](articles/06-first-path.md) covers two: each path delivers its own copy
 of the preamble, and the receiver anchors on the first within the equalizer's reach, not
-the strongest, even when the scan formed no group for it. Think about these before the
-next article:
+the strongest, even when the scan formed no group for it. These questions connect
+acquisition to the equalizer:
 
 1. The echo arrives 12 symbols behind the anchor. How many taps half a symbol apart does
    an equalizer need to reach it, and what sets that number before training?

@@ -23,8 +23,7 @@
 // stage; the encode/decode/soft-metric functions build and parse a block; the
 // EOM/flush + pack_body_payload functions frame the payload; BodyAudioStreamModulator
 // renders symbols to 48 kHz audio. Constants (symbol rate 2400, segment 480, EOM
-// 0x4B65A5B2) are here. The decode-side functions are declared here; their bodies
-// arrive with the receiver series. Teaching walkthrough:
+// 0x4B65A5B2) are here. Teaching walkthrough:
 //   modem/m110a/body-waveform-and-scrambler-explainer.md
 // =============================================================================
 
@@ -55,7 +54,7 @@ inline constexpr ::modem::common::Baud body_symbol_rate{body_symbol_rate_baud};
 inline constexpr ::modem::common::SampleRate body_audio_sample_rate{body_audio_sample_rate_hz};
 inline constexpr ::modem::common::Frequency body_carrier{body_carrier_hz, ::modem::common::Hz};
 // The body carrier's phase advance per 48 kHz sample: two_pi * 1800 / 48000 in Real,
-// the shipped operation order (0x3E714639, locked in rates.hpp).
+// the shipped operation order (0x3E714639, pinned in rates.hpp).
 inline constexpr float body_carrier_radians_per_sample = ::modem::common::radians_per_sample(body_carrier, body_audio_sample_rate);
 constexpr std::size_t body_audio_samples_per_symbol = ::modem::common::samples_per_symbol(body_audio_sample_rate, body_symbol_rate);
 
@@ -217,7 +216,7 @@ struct BodyEncodeScratch
 struct BodyEncodeState
 {
     // MIL-STD-188-110B routes UNKNOWN DATA, EOM, and FLUSH through one
-    // continuous K=7 encoder. Zero is our transmission-start convention;
+    // continuous K=7 encoder. Zero is the transmission-start convention;
     // the standard does not specify an initial encoder register value.
     std::uint8_t fec_state{};
 };
@@ -236,9 +235,9 @@ struct BodyDecodeScratch
 // code bits that the decoded information re-encodes to disagree with the hard
 // decisions of the received code bits, and how many were compared (none for the
 // uncoded 4800 bps mode). Their ratio is a decoded block's own quality figure in the
-// FEC's domain: near one half for a block whose symbols the deinterleaver scrambled, a
-// fraction of that for a block decoded through the channel's errors. A reader takes
-// differences between blocks.
+// FEC's domain: near one half for a block whose symbols the deinterleaver scrambled (a
+// capture gap filled wrong, serial_gap_repair.cpp), a fraction of that for a block
+// decoded through the channel's errors. A reader takes differences between blocks.
 struct BodyDecodeState
 {
     std::uint8_t fec_state{};
@@ -282,8 +281,12 @@ inline constexpr std::array<DesignatorRow, 7> designator_rows{{
 [[nodiscard]] constexpr Result<BodyDesignators> body_designators(BodyMode mode) noexcept
 {
     const auto* row = find_designator_row(mode.data_rate);
+    // Coded modes have short and long designators; only uncoded 4800 bypasses
+    // interleaving. Reject an unrepresentable mode before deriving its geometry.
+    const bool valid_interleave =
+        mode.data_rate == DataRate::bps4800 ? mode.interleave == BodyInterleave::zero : mode.interleave == BodyInterleave::short_block || mode.interleave == BodyInterleave::long_block;
 
-    if (row == nullptr || (mode.data_rate == DataRate::bps4800 && mode.interleave != BodyInterleave::zero))
+    if (row == nullptr || !valid_interleave)
     {
         return Status{StatusCode::invalid_configuration, "unsupported body mode"};
     }
@@ -301,7 +304,7 @@ inline constexpr std::array<DesignatorRow, 7> designator_rows{{
 //   2400/4800; 75 bps is Walsh-spread dibits. FEC: rate 1/2, x2 (300), x4 (150),
 //   uncoded (4800). constexpr so the whole table folds at compile time.
 // 5th-grade view: Fill in the recipe card for this mode - how many of each kind of
-//   symbol - so every other part knows what to expect.
+//   symbol - so each subsequent stage uses the same geometry.
 // -----------------------------------------------------------------------------
 [[nodiscard]] constexpr Result<BodyBlockPlan> body_block_plan(BodyMode mode) noexcept
 {
@@ -470,7 +473,7 @@ inline constexpr std::array<BodyMode, 13> body_modes_all{{
 
 inline constexpr BodyScratchBounds body_scratch_max = body_scratch_bounds();
 
-// Assert the folded maxima so the numbers are legible here and any drift fails the
+// Pin the folded maxima so the numbers are legible here and any drift fails the
 // build (long 2400 dominates every field except the uncoded 4800 information run).
 static_assert(body_scratch_max.transmitted_symbols == 11520U);
 static_assert(body_scratch_max.coded_bits == 23040U);
@@ -495,7 +498,7 @@ static_assert(body_scratch_max.survivors == 737280U);
 // continuous stream across blocks with flush at the transmission end, so a
 // receiver can concatenate these per-block metrics and run a single
 // continuous Viterbi over the whole transmission: per-block decoding leaves
-// each boundary's trailing bits unterminated and ties the next block to a
+// each boundary's trailing bits unterminated and pins the next block to a
 // single possibly-wrong state, which measurably concentrates rare-tail
 // errors in the ~30 bits straddling every block boundary. Coded rates only.
 [[nodiscard]] Status body_block_soft_metrics(IQSampleSpan received_symbols, const BodyBlockPlan& plan, BodyDecodeScratch scratch, std::span<float> rate_half_soft) noexcept;
@@ -509,7 +512,8 @@ static_assert(body_scratch_max.survivors == 737280U);
 // append_body_eom_and_flush frames it) and its Hamming distance. The scan
 // stops at the first exact match and otherwise keeps the earliest position
 // of the smallest distance; a stream too short for one 32-bit window
-// reports first_bit = bits.size() and body_eom_bits + 1 errors.
+// reports first_bit = bits.size() and body_eom_bits + 1 errors. This was
+// m110_rx_decode's find_eom ( moved it here).
 struct BodyEomMatch
 {
     std::size_t first_bit{};
@@ -528,8 +532,9 @@ struct BodyEomMatch
 }
 
 // Packs octets[i] from bits[(first_octet + i) * 8 ...] LSB-first: the first
-// decoded bit is bit 0 of the octet, the DTE byte order. buffer_too_small when
-// the bits do not cover the requested octets.
+// decoded bit is bit 0 of the octet, the DTE byte order every rx_decode
+// verdict and payload hash used (extract_payload). buffer_too_small when the
+// bits do not cover the requested octets.
 [[nodiscard]] Status pack_body_payload(BitSpan bits, std::size_t first_octet, MutableBitSpan octets) noexcept;
 [[nodiscard]] Status body_tribits_to_iq(BitSpan tribits, MutableIQSampleSpan output) noexcept;
 [[nodiscard]] Status body_tribits_to_audio(BitSpan tribits, MutableSampleSpan output, float& carrier_phase_radians) noexcept;
