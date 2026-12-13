@@ -24,7 +24,7 @@ cmake --install build --config Release
 Catch2 is a test dependency with its own license. To use an existing public
 Catch2 checkout, set MODEM_CATCH2_SOURCE_DIR. MODEM_BUILD_TESTS=OFF omits Catch2
 tests; existing article demonstration targets remain. MODEM_ARTICLE_DATA=OFF
-is the default and does not fetch the optional off-air recordings. Passing
+is the default and does not fetch the optional synthetic article recordings. Passing
 synthetic tests is not a claim that the optional recording tests ran.
 
 ## Installed targets

@@ -20,10 +20,9 @@ anonymous HTTPS, verifies its exact size/hash and flat member inventory, and
 extracts it into the build's `test-data` directory. No token or personal runner
 is needed. Network failure, missing assets or corrupt data fail configuration.
 
-**Release preparation:** the URL in this candidate is planned, not published.
-The release owner must upload and anonymously verify this exact pack before
-publishing the source that enables the full recipe. Reviewers can use the
-staged local pack in the meantime.
+The [published CW reference pack](https://github.com/kg7hf/modem-core/releases/tag/testdata-cw-reference-v1)
+is available without authentication. The same verified pack can be supplied
+locally for an offline build.
 
 Extract `cw-reference-v1.zip` into a directory of your choice and pass the inner
 `cw-reference-v1` directory, not the ZIP file:
