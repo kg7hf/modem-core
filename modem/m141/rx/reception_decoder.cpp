@@ -243,7 +243,10 @@ void Ale2GReceptionFramer::describe_frame(const Ale2GReceivedFrame& frame) noexc
     const auto* origin = frame.origin();
     const auto* destination = frame.destination();
     mDetails.conclusion = conclusion(origin);
-    mDetails.origin_complete = address_complete(origin);
+    // An unpadded final address may be a lost-tail prefix. Soundings need
+    // an observed end before publishing a station identity. Addressed frames
+    // retain their existing rule: valid short replies have no end marker.
+    mDetails.origin_complete = address_complete(origin) && (!frame.is_sounding() || !origin->end_unconfirmed);
     mDetails.destination_complete = address_complete(destination);
     mDetails.chain_broken = std::ranges::any_of(frame.view(), &Ale2GFrameElement::chain_broken);
     mDetails.truncated = frame.overflow_elements != 0U || std::ranges::any_of(frame.view(), &Ale2GFrameElement::truncated) || address_too_long(origin) || address_too_long(destination);
