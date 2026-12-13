@@ -46,6 +46,9 @@ target_link_libraries(common_sequence_history_tests PRIVATE Modem::Common Catch2
 m110_release_options(common_sequence_history_tests)
 modem_copy_runtime(common_sequence_history_tests)
 catch_discover_tests(common_sequence_history_tests TEST_PREFIX "common.sequence_history: ")
+add_test(NAME cw_pack_installation COMMAND "${CMAKE_COMMAND}"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/cw-pack-installation"
+    -P "${PROJECT_SOURCE_DIR}/tests/cw_pack_installation.cmake")
 find_package(Threads REQUIRED)
 set(m110_bench_sources)
 foreach(unit front_end_harness impairments manifest_json receive_chain test_channel test_waveform wav_file)
