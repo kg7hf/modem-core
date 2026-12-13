@@ -57,6 +57,37 @@ The received frame provides `destination()` and `origin()`
 pointers that can be null. Inspect them before use. A sounding has an
 origin and conclusion but no destination.
 
+### Address-end confirmation for soundings
+
+- **50K view:** A sounding must identify the station that transmitted it. A lost
+  final continuation must not turn `N4TCW` into a different station named `N4T`.
+- **Detailed view:** The baseline assembler sets `end_unconfirmed` on an ordinary
+  address whose last word is full. Fill, the 15-character maximum, a fixed special
+  address pattern, or an adjacent next element establishes the end. A lead after
+  a missing-word gap does not establish it. Matching repeats retain any end already
+  established, but repeated scanning `TO` prefixes alone do not prove a whole
+  destination. Sounding origin selection prefers a chain with an established end;
+  reception publication labels an unresolved sounding as `partial_frame` and does
+  not deliver it to the station as a complete sounding.
+- **Plain-language view:** Keep the letters that arrived, but do not report a new
+  station when the end of its name may be missing.
+
+```text
+TIS[N4T] then silence                -> partial N4T
+TIS[N4T] DATA[CW@] then silence      -> sounding N4TCW
+TIS[HFN] TIS[HFN] then silence      -> sounding HFN
+TIS[N4T] DATA[CW@] TIS[N4T] silence -> sounding N4TCW
+```
+
+`complete()` keeps its existing chain-integrity meaning for addressed calls and
+replies. A valid reply from `KM4CZU` or another 3/6/9/12-character address can end
+without fill or a repeated conclusion. A lost tail and that valid reply cannot
+always be distinguished from received words alone. This correction therefore
+requires the extra end check for **soundings**, not all addressed traffic. A lone
+unpadded 3/6/9/12-character sounding remains visible as a partial reception;
+repeated short soundings, padded addresses and maximum-length addresses remain
+usable. No callsign-length blacklist or contact-list inference is used.
+
 ## 5. Reception classification
 
 `Ale2GReceptionFramer` accumulates raw words, command descriptions and

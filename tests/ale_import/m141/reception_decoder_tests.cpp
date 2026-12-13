@@ -865,7 +865,8 @@ TEST_CASE("A faded continuation inside a repeated sounding keeps the later clean
 {
     // The receiver keeps tracker alignment for a sounding. A one-word fade can
     // flush an earlier repetition while a later whole chain is still coming.
-    // Both complete identities must be received.
+    // The first confirmed identity survives. The final isolated 12-character
+    // repetition has no fill or following lead and must remain end-unconfirmed.
     Capture capture{true};
     Ale2GReceptionDecoder decoder;
     REQUIRE(decoder.open(capture).is_ok());
@@ -890,7 +891,12 @@ TEST_CASE("A faded continuation inside a repeated sounding keeps the later clean
             ++complete_identities;
         }
     }
-    CHECK(complete_identities >= 2U);
+    CHECK(complete_identities == 1U);
+    REQUIRE(capture.count == 2U);
+    CHECK(capture.entries.at(0U).kind == Ale2GReceptionKind::sounding);
+    CHECK(capture.entries.at(1U).kind == Ale2GReceptionKind::partial_frame);
+    CHECK(capture.entries.at(1U).origin == "KG7HFSTATION");
+    CHECK_FALSE(capture.entries.at(1U).detail.origin_complete);
 }
 
 TEST_CASE("A sounding entered mid-burst is measured against its own channel's earlier quiet", "[m141][reception][baseline]")
@@ -1046,4 +1052,128 @@ TEST_CASE("ALE decodes the independent ION2G recording with invariant reception 
     CHECK(small.detail.raw_words == large.detail.raw_words);
     CHECK(small.origin == large.origin);
     CHECK(small.destination == large.destination);
+}
+
+TEST_CASE("An address with an unobserved tail is partial while bounded short soundings survive", "[m141][reception][address-end]")
+{
+    for (const auto conclusion : {Ale2GWordType::tis, Ale2GWordType::twas})
+    {
+        for (const std::string_view address : {"A", "AB", "HFN", "KG7HF", "N5PWU1", "ABCDEFGHI", "ABCDEFGHIJKL", "ABCDEFGHIJKLMNO"})
+        {
+            for (const std::size_t repeats : {1U, 2U, 12U})
+            {
+                CAPTURE(address, repeats);
+                Capture capture;
+                Ale2GReceptionFramer framer;
+                framer.bind(capture);
+                WordFeeder feed{framer};
+                Ale2GFrame sounding{};
+                REQUIRE(ale_build_sounding(sounding, conclusion, address, repeats).is_ok());
+                for (const auto word : sounding.words())
+                {
+                    feed.word(word);
+                }
+                framer.flush();
+                REQUIRE(capture.count == 1U);
+                const bool whole = address.size() % 3U != 0U || repeats > 1U || address.size() == ale_max_address_characters;
+                CHECK(capture.entries.front().origin == address);
+                CHECK(capture.entries.front().detail.origin_complete == whole);
+                CHECK(capture.entries.front().kind == (whole ? Ale2GReceptionKind::sounding : Ale2GReceptionKind::partial_frame));
+                CHECK(capture.delivered_count == (whole ? 1U : 0U));
+            }
+        }
+    }
+}
+
+TEST_CASE("A lost sounding tail cannot replace a complete earlier repetition", "[m141][reception][address-end]")
+{
+    for (const bool full_first : {false, true})
+    {
+        Capture capture;
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        WordFeeder feed{framer};
+        feed.word(ale_pack_word(Ale2GWordType::tis, 'N', '4', 'T'));
+        if (full_first)
+        {
+            feed.word(ale_pack_word(Ale2GWordType::data, 'C', 'W', '@'));
+            feed.word(ale_pack_word(Ale2GWordType::tis, 'N', '4', 'T'));
+        }
+        CHECK_FALSE(framer.advance({1U, 10U * word_samples}));
+        REQUIRE(capture.count == 1U);
+        CHECK(capture.entries.front().origin == (full_first ? "N4TCW" : "N4T"));
+        CHECK(capture.entries.front().kind == (full_first ? Ale2GReceptionKind::sounding : Ale2GReceptionKind::partial_frame));
+        CHECK(capture.delivered_count == (full_first ? 1U : 0U));
+    }
+}
+
+TEST_CASE("Missing words cannot certify repeated prefixes or splice an address", "[m141][reception][address-end]")
+{
+    for (const bool lost_pair : {false, true})
+    {
+        Capture capture;
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        WordFeeder feed{framer};
+        feed.word(ale_pack_word(Ale2GWordType::tis, 'N', '4', 'T'));
+        feed.skip(lost_pair ? 2U : 1U);
+        if (lost_pair)
+        {
+            feed.word(ale_pack_word(Ale2GWordType::data, 'C', 'W', '@'));
+        }
+        else
+        {
+            feed.word(ale_pack_word(Ale2GWordType::tis, 'N', '4', 'T'));
+        }
+        framer.flush();
+        REQUIRE(capture.count == 1U);
+        CHECK(capture.entries.front().kind == Ale2GReceptionKind::partial_frame);
+        CHECK_FALSE(capture.entries.front().detail.origin_complete);
+        CHECK(capture.delivered_count == 0U);
+    }
+}
+
+TEST_CASE("Addressed replies preserve short origins without a sounding end marker", "[m141][reception][address-end]")
+{
+    for (const std::string_view origin : {"HFN", "KM4CZU", "KB1RGE"})
+    {
+        Capture capture;
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        WordFeeder feed{framer};
+        Ale2GFrame reply{};
+        REQUIRE(ale_build_reply(reply, "KG7HF", origin, Ale2GWordType::tis).is_ok());
+        for (const auto word : reply.words())
+        {
+            feed.word(word);
+        }
+        framer.flush();
+        REQUIRE(capture.count == 1U);
+        CHECK(capture.entries.front().origin == origin);
+        CHECK(capture.entries.front().kind == Ale2GReceptionKind::call);
+        CHECK(capture.entries.front().detail.origin_complete);
+        CHECK(capture.delivered_count == 1U);
+    }
+}
+
+TEST_CASE("A rendered sounding with its last continuation faded never publishes the prefix", "[m141][reception][address-end]")
+{
+    for (const auto conclusion : {Ale2GWordType::tis, Ale2GWordType::twas})
+    {
+        Capture capture;
+        Ale2GReceptionDecoder decoder;
+        REQUIRE(decoder.open(capture).is_ok());
+        Ale2GFrame sounding{};
+        REQUIRE(ale_build_sounding(sounding, conclusion, "N4TCW", 1U).is_ok());
+        auto audio = rendered_burst(sounding);
+        std::fill(audio.begin() + static_cast<std::ptrdiff_t>(word_samples), audio.end(), 0.0F);
+        feed_decoder(decoder, audio);
+        drain(decoder);
+        REQUIRE(decoder.finish().is_ok());
+        REQUIRE(capture.count == 1U);
+        CHECK(capture.entries.front().origin == "N4T");
+        CHECK(capture.entries.front().kind == Ale2GReceptionKind::partial_frame);
+        CHECK_FALSE(capture.entries.front().detail.origin_complete);
+        CHECK(capture.delivered_count == 0U);
+    }
 }
