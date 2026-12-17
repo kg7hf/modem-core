@@ -56,11 +56,13 @@ namespace
 //
 // Completeness outranks length, because a chain with a hole in it is not an identity at
 // all - a broken six-character element must not beat a clean three-character one.
-[[nodiscard]] bool is_better_identity(const Ale2GFrameElement& candidate, const Ale2GFrameElement& incumbent) noexcept
+[[nodiscard]] bool is_better_identity(const Ale2GFrameElement& candidate, const Ale2GFrameElement& incumbent, bool require_end = false) noexcept
 {
-    if (candidate.complete() != incumbent.complete())
+    const bool candidate_complete = candidate.complete() && (!require_end || !candidate.end_unconfirmed);
+    const bool incumbent_complete = incumbent.complete() && (!require_end || !incumbent.end_unconfirmed);
+    if (candidate_complete != incumbent_complete)
     {
-        return candidate.complete();
+        return candidate_complete;
     }
 
     return candidate.length > incumbent.length;
@@ -96,6 +98,7 @@ const Ale2GFrameElement* Ale2GReceivedFrame::origin() const noexcept
     // lost a continuation word it will not have coalesced with the clean ones - so the
     // choice between them matters here too.
     const Ale2GFrameElement* best = nullptr;
+    const bool require_end = is_sounding();
 
     for (std::size_t index = 0U; index < element_count; ++index)
     {
@@ -106,7 +109,7 @@ const Ale2GFrameElement* Ale2GReceivedFrame::origin() const noexcept
             continue;
         }
 
-        if ((best == nullptr) || is_better_identity(element, *best))
+        if ((best == nullptr) || is_better_identity(element, *best, require_end))
         {
             best = &element;
         }
@@ -287,14 +290,17 @@ void Ale2GFrameAssembler::coalesce_last() noexcept
     Ale2GFrameElement& last = mCurrent.elements[mCurrent.element_count - 1U];
     Ale2GFrameElement& previous = mCurrent.elements[mCurrent.element_count - 2U];
 
-    // Only fold together elements that are certainly the same thing. A broken or
-    // truncated element is an incomplete identity, and two incomplete identities that
-    // happen to share a prefix are not known to be equal.
-    if (!last.complete() || !previous.complete() || (last.type != previous.type) || (last.view() != previous.view()))
+    // Collapse identical text without manufacturing address-end confirmation.
+    // Never fold a chain with a known loss or overflow into a clean identity.
+    if (last.chain_broken || previous.chain_broken || last.truncated || previous.truncated || (last.type != previous.type) || (last.view() != previous.view()))
     {
         return;
     }
 
+    // Matching unresolved prefixes may collapse for bounded storage, but do not
+    // become complete by repetition alone. Retain a boundary already observed
+    // on an identical whole address, including a final unresolved repeat.
+    previous.end_unconfirmed = previous.end_unconfirmed && last.end_unconfirmed;
     previous.repeats = ::modem::common::add_sat(previous.repeats, last.repeats);
     previous.word_count = ::modem::common::add_sat(previous.word_count, last.word_count);
     --mCurrent.element_count;
@@ -368,6 +374,11 @@ void Ale2GFrameAssembler::append_continuation(std::uint32_t word24, Ale2GWordTyp
         --element.length;
     }
 
+    if (element.type != Ale2GWordType::cmd)
+    {
+        element.end_unconfirmed = (ale_word_character(word24, ale_characters_per_word - 1U) != ale_address_fill) && (element.length < ale_max_address_characters);
+    }
+
     ++element.word_count;
     mExpectedContinuation = other_continuation(type);
 }
@@ -423,6 +434,10 @@ void Ale2GFrameAssembler::append_lead(const Ale2GReceivedWord& word, Ale2GWordTy
             }
         }
 
+        element.end_unconfirmed = (type != Ale2GWordType::cmd) &&
+                                  ((lead_kind == Ale2GAddressKind::individual) || (lead_kind == Ale2GAddressKind::wildcard) || (lead_kind == Ale2GAddressKind::invalid)) &&
+                                  (element.length == ale_characters_per_word);
+
         ++mCurrent.element_count;
         mExpectedContinuation = Ale2GWordType::data;
         mMessagePhaseUnknown = false;
@@ -449,6 +464,31 @@ void Ale2GFrameAssembler::append_lead(const Ale2GReceivedWord& word, Ale2GWordTy
     else
     {
         ++mCurrent.overflow_elements;
+    }
+}
+
+bool Ale2GFrameAssembler::has_word_gap(const Ale2GReceivedWord& word) const noexcept
+{
+    return mHavePrevious && word.symbol_index > mPreviousSymbol && word.symbol_index - mPreviousSymbol > adjacent_word_limit_symbols();
+}
+
+// A decoded adjacent element lead proves where the preceding address ended.
+// A lead after a missing word cannot: the missing word may have been its tail.
+// Identical three-character TO words are scanning prefixes, not whole-address
+// repeats. Their final leading-call copy is confirmed by the next different
+// element; keep coalescing their counts without certifying them prematurely.
+void Ale2GFrameAssembler::observe_element_boundary(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept
+{
+    if (mCurrent.element_count == 0U || !mHavePrevious || word.symbol_index <= mPreviousSymbol || word.symbol_index - mPreviousSymbol > adjacent_word_limit_symbols())
+    {
+        return;
+    }
+
+    auto& previous = mCurrent.elements[mCurrent.element_count - 1U];
+    const bool scanning_prefix = previous.type == Ale2GWordType::to && type == Ale2GWordType::to && previous.length == ale_characters_per_word && previous.lead_word == word.word;
+    if (!scanning_prefix)
+    {
+        previous.end_unconfirmed = false;
     }
 }
 
@@ -518,10 +558,17 @@ bool Ale2GFrameAssembler::add(const Ale2GReceivedWord& word) noexcept
     }
     else if (ale_is_lead_word(type) || group_member_lead)
     {
+        observe_element_boundary(word, type);
         append_lead(word, type);
     }
     else
     {
+        // Losing an even number of address continuations preserves DATA/REP phase.
+        // The sample spacing still exposes the hole; later fill cannot repair it.
+        if (mCurrent.element_count != 0U && mCurrent.elements[mCurrent.element_count - 1U].type != Ale2GWordType::cmd && has_word_gap(word))
+        {
+            mCurrent.elements[mCurrent.element_count - 1U].chain_broken = true;
+        }
         append_continuation(word.word, type);
     }
 

@@ -179,12 +179,15 @@ struct Ale2GFrameElement
     std::uint16_t repeats{};                             // identical lead words seen (1 = sent once)
     bool chain_broken{};                                 // a continuation word was lost
     bool truncated{};                                    // ran past ale_max_element_characters
+    bool end_unconfirmed{};                              // baseline address may have lost its final continuation
 
     // The characters as a view. Valid for the lifetime of THIS object - it points into
     // the array above, so do not keep it past a reset() or a copy going out of scope.
     [[nodiscard]] std::string_view view() const noexcept { return std::string_view{text.data(), length}; }
 
-    // Whether this element can be trusted as an identity.
+    // Chain integrity, also used by addressed-call handling. A lone unpadded
+    // conclusion can be a legitimate short reply, so this does not require an
+    // observed end. Sounding publication additionally checks end_unconfirmed.
     [[nodiscard]] bool complete() const noexcept { return !chain_broken && !truncated && (length > 0U); }
 };
 
@@ -274,6 +277,8 @@ private:
     // Close/coalesce the preceding element, then admit the next lead within capacity.
     void append_lead(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept;
     void append_continuation(std::uint32_t word24, Ale2GWordType type) noexcept;
+    [[nodiscard]] bool has_word_gap(const Ale2GReceivedWord& word) const noexcept;
+    void observe_element_boundary(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept;
 
     Ale2GReceivedFrame mCurrent{};
     Ale2GReceivedFrame mCompleted{};

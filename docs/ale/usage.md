@@ -152,6 +152,20 @@ modem::common::Status begin_receive(
 The sink's `on_reception` receives origin/destination views, a frame
 pointer and details pointer valid for that callback only. Classify
 `partial_frame` separately from a complete sounding or call.
+
+A sounding whose final address word is full needs an observed end: address fill,
+the maximum address length, a fixed special pattern, or an adjacent following
+element. Otherwise its surviving prefix is a `partial_frame`, not a confirmed
+station identity. Repeated short soundings remain valid, and a partial final
+repeat does not replace an earlier confirmed full identity. The assembler exposes
+this uncertainty as `Ale2GFrameElement::end_unconfirmed`.
+
+This additional check applies to soundings. Addressed calls and replies retain
+the existing chain-integrity rule because a valid 3/6/9/12-character reply may
+end without fill or a repeated conclusion. Such a reply cannot always be
+distinguished from an address with a lost tail. Rebuild library consumers after
+updating this public C++ frame structure; the ALE wire format is unchanged.
+
 The `deliverable` flag is a protocol eligibility hint, not permission
 to transmit without validating the exchange.
 
