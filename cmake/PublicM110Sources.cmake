@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Paul R. Decker (KG7HF)
+
+set(public_m110_base_sources
+    modem/m110a/body_audio_stream_frontend.cpp
+    modem/m110a/body_receive_stream.cpp
+    modem/m110a/body_waveform.cpp
+    modem/m110a/capture_routes.cpp
+    modem/m110a/clock_resampler.cpp
+    modem/m110a/coded_mismatch.cpp
+    modem/m110a/demapper.cpp
+    modem/m110a/equalizer.cpp
+    modem/m110a/interleaver.cpp
+    modem/m110a/message_end.cpp
+    modem/m110a/probe_relock.cpp
+    modem/m110a/receive_input_stage.cpp
+    modem/m110a/receiver.cpp
+    modem/m110a/scrambler.cpp
+    modem/m110a/serial_burst_capture.cpp
+    modem/m110a/serial_burst_decode.cpp
+    modem/m110a/serial_gap_repair.cpp
+    modem/m110a/streaming_burst_decoder.cpp
+    modem/m110a/synchronization.cpp
+    modem/m110a/transmission_end.cpp
+    modem/m110a/transmit_clock.cpp
+    modem/m110a/transmitter.cpp
+    modem/m110a/turbo_burst_decoder.cpp
+    modem/m110a/turbo_equalizer.cpp
+    modem/m110a/turbo_window_decoder.cpp
+    modem/m110a/two_pass_receiver.cpp
+    modem/m110a/window_arbiter.cpp
+)
+set(public_m110_cw_sources
+    modem/m110a/cw_line_detector.cpp
+    modem/m110a/cw_line_tracker.cpp
+    modem/m110a/cw_numeric.cpp
+    modem/m110a/cw_tone_canceller.cpp
+)
+set(public_m110_band_sources
+    modem/m110a/receive_band_limit.cpp
+)
+set(public_m110_cir_sources
+    modem/m110a/burst_completion.cpp
+    modem/m110a/burst_reference.cpp
+    modem/m110a/channel_fit.cpp
+    modem/m110a/lane_selection.cpp
+    modem/m110a/lane_stream_pass.cpp
+    modem/m110a/pass_end_watch.cpp
+    modem/m110a/reencode_screen.cpp
+)

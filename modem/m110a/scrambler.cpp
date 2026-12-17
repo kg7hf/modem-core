@@ -8,11 +8,12 @@ scrambler.cpp - the three scramblers + the modified-Gray constellation map
 Three DIFFERENT mechanisms for three purposes:
   BodyDataRandomizer  WHITENING: a 12-bit LFSR (seed 0xBAD, 110B Fig 6, 8 clocks/
                       tribit, reset @160 sym). Its tribit is ADDED mod 8 to every
-                      transmitted body symbol (subtracted on receive) so the spectrum
-                      stays even regardless of the data.
+                      transmitted body symbol, data and probe alike (subtracted on
+                      receive) so the spectrum stays even regardless of the data.
   SyncRandomizer      PREAMBLE: a fixed 32-entry sequence cycled by index; the sync
-                      scramble added to every preamble symbol. (Probe symbols are
-                      whitened by BodyDataRandomizer, like the data.)
+                      scramble on every preamble symbol. The probes do not use it.
+  HighRateScrambler   110C: an x^9+x^4+1 LFSR; scramble/descramble PSK (add mod 8) and
+                      QAM (XOR mask).
   modified_gray_decode  the constellation bit->tribit map shared by the demapper and
                       the transmit mapper (adjacent points differ in one bit).
 Teaching walkthrough: modem/m110a/body-waveform-and-scrambler-explainer.md
@@ -36,8 +37,8 @@ constexpr std::array<std::uint8_t, 32> sync_sequence{7U, 4U, 3U, 0U, 5U, 1U, 5U,
 void BodyDataRandomizer::reset() noexcept
 {
     // MIL-STD-188-110B Figure 6, printed page 46. Bit 11 is the leftmost
-    // stage and bits 2..0 are the three output stages. An independent
-    // reference implementation confirms all 160 output symbols for this
+    // stage and bits 2..0 are the three output stages. The independent
+    // DataScramblerFixed comparison confirms all 160 output symbols for this
     // convention.
     mState = 0xBADU;
     mSymbolsGenerated = 0U;

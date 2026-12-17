@@ -1,0 +1,35 @@
+# Copyright (C) 2026 Paul R. Decker (KG7HF)
+
+# SPDX-License-Identifier: GPL-3.0-or-later
+if(NOT MODEM_BUILD_TESTS)
+    return()
+endif()
+function(ale_test_options target)
+    target_link_libraries(${target} PRIVATE Modem::M141 modem_project_options)
+    if(MODEM_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE --coverage -fprofile-update=atomic -O${MODEM_COVERAGE_OPTIMIZATION} -g)
+        target_link_options(${target} PRIVATE --coverage)
+    endif()
+    modem_copy_runtime(${target})
+endfunction()
+set(ale_units address profile word_coding receiver interference frame_builder aqc orderwire dbm arq linking_protection link_station ale_station lqa_memory scan_engine signal_presence receive_stream)
+set(ale_unit_sources tests/ale_import/m141/main.cpp tests/ale_import/test_support.cpp tests/ale_import/support/impairments.cpp tests/ale_import/support/test_channel.cpp)
+foreach(unit IN LISTS ale_units)
+    list(APPEND ale_unit_sources tests/ale_import/m141/${unit}_tests.cpp)
+endforeach()
+add_executable(modem_m141_tests ${ale_unit_sources})
+ale_test_options(modem_m141_tests)
+add_test(NAME modem.m141.unit COMMAND modem_m141_tests)
+foreach(suite frame_assembler halfloop link_lifecycle tone_snr linked_amd modulation tx_render listen_gate golay reception_decoder slot_timing)
+    add_executable(m141_${suite}_tests tests/ale_import/m141/${suite}_tests.cpp)
+    if(suite STREQUAL "reception_decoder")
+        target_sources(m141_${suite}_tests PRIVATE
+            tests/ale_import/support/impairments.cpp
+            tests/ale_import/support/test_channel.cpp)
+    endif()
+    target_link_libraries(m141_${suite}_tests PRIVATE Catch2::Catch2WithMain)
+    ale_test_options(m141_${suite}_tests)
+    # Hidden replay cases require separately supplied recordings. The ordinary
+    # package suite runs all self-contained cases, without private captures.
+    catch_discover_tests(m141_${suite}_tests TEST_SPEC "~[.]" TEST_PREFIX "m141.${suite}: ")
+endforeach()

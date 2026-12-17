@@ -8,10 +8,10 @@
 #include <cstdint>
 
 // =============================================================================
-// scrambler.hpp - body whitening, sync sequence, Gray map
+// scrambler.hpp - body whitening, sync sequence, high-rate scrambler, Gray map
 // =============================================================================
-// BodyDataRandomizer (whitening LFSR, data and probes), SyncRandomizer (fixed
-// preamble sequence) and modified_gray_decode (the
+// BodyDataRandomizer (whitening LFSR on every body symbol, probes included),
+// SyncRandomizer (fixed preamble sequence) and modified_gray_decode (the
 // constellation bit->tribit mapping shared with the demapper).
 // Teaching walkthrough: modem/m110a/body-waveform-and-scrambler-explainer.md
 // =============================================================================
@@ -76,7 +76,7 @@ private:
 
 // The body mapping of a width-bit source value to its tribit, before the
 // scrambler: 1 bit -> 0/4, 2 bits -> Gray << 1, 3 bits -> Gray. The transmit
-// mapper and both demappers use it.
+// mapper, both demappers and the turbo soft symbol all use it.
 [[nodiscard]] constexpr std::uint8_t mapped_tribit(std::uint8_t value, std::uint8_t width) noexcept
 {
     if (width == 1U)
@@ -100,7 +100,7 @@ private:
     return ::modem::common::low_bits<3>(tribit + randomizer);
 }
 
-// The width-2 mapping is derived, not tabulated: check all four entries against the former table {0, 2, 6, 4}.
+// The width-2 mapping is derived, not tabulated: pin all four entries to the former table {0, 2, 6, 4}.
 static_assert(mapped_tribit(0U, 2U) == 0U && mapped_tribit(1U, 2U) == 2U && mapped_tribit(2U, 2U) == 6U && mapped_tribit(3U, 2U) == 4U);
 static_assert(tribit_add(7U, 5U) == 4U);
 

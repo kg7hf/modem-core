@@ -1,8 +1,14 @@
 # Security policy
 
-This repository is teaching code: the transmit side of a MIL-STD-188-110A/B
-serial-tone HF modem. It runs no service and handles no secrets, but if you find a
-security problem in the code, or in how it is built and published, please report it
+This repository provides serial-tone modem and 2G ALE libraries. Applications
+feed them received audio and decoded protocol data, which may be malformed or
+come from an untrusted transmitter. The libraries do not open a network service
+or operate radio hardware on their own.
+
+ALE linking-protection APIs accept key material. Applications own its
+provisioning, storage, lifetime and access controls. Linking protection does not
+provide confidentiality for message payloads. Report problems in parsing,
+buffer handling, protocol state, key handling or the build and release process
 privately rather than in a public issue.
 
 ## Reporting

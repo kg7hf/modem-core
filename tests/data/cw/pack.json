@@ -1,0 +1,82 @@
+{
+  "schema": "modem.test-data-pack/1",
+  "package_id": "cw-reference-v1",
+  "root": "cw-reference-v1",
+  "archive": "cw-reference-v1.zip",
+  "archive_bytes": 1483042,
+  "archive_sha256": "a836da85b34789bd6affeb2adcdc266e46786edd07be18a760e55a2cab0864ec",
+  "files": [
+    {
+      "path": "COPYING",
+      "bytes": 35149,
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "path": "README.md",
+      "bytes": 1432,
+      "sha256": "a578e0b8ef21c0d1c35deb2fbe0e6e0eb382a51561f71c21bb2a13476fe5278b"
+    },
+    {
+      "path": "comb.report.json",
+      "bytes": 282,
+      "sha256": "d352763d1155b6a58685d7b7a12567403d235f56f6be2854e0853e9f2a118839"
+    },
+    {
+      "path": "comb.residual.f32",
+      "bytes": 28800,
+      "sha256": "19a9b0eb3572bcbee480f15089a756416b5ec8619f8f95fc78658f727be4fbf9"
+    },
+    {
+      "path": "comb.wav",
+      "bytes": 288044,
+      "sha256": "038079c0c1c895545bc6952962fe5a60775882a460a9828cdd5fc20135100f67"
+    },
+    {
+      "path": "keyed.cleaned.f32",
+      "bytes": 480000,
+      "sha256": "afc1550423451bae647d53be3075aa9faca3dd149bcb36bec9d7eb7d6da2af0e"
+    },
+    {
+      "path": "keyed.report.json",
+      "bytes": 762,
+      "sha256": "7d46f597306b9bbdf2e34c885cb63cf5858c9b6b810ff3fd152b91fabb5db88d"
+    },
+    {
+      "path": "keyed.residual.f32",
+      "bytes": 24000,
+      "sha256": "92a12ed20f463babaec777239d324b75e08224e176ab025bd899bffdee5992bb"
+    },
+    {
+      "path": "keyed.wav",
+      "bytes": 240044,
+      "sha256": "d1348b33f439dee08e91d77020a78d314032f4252ed728a7a9979811aa878fa3"
+    },
+    {
+      "path": "manifest.json",
+      "bytes": 1009,
+      "sha256": "b0ad57069186211e3ce7a6a161ea3274057af782d30f05ac3e984ebbf571f585"
+    },
+    {
+      "path": "pileup.cleaned.f32",
+      "bytes": 384000,
+      "sha256": "1b4795022ce56e30de1b0996e6d673ead87a660cbf0a29801f59ab0bdab3c257"
+    },
+    {
+      "path": "pileup.report.json",
+      "bytes": 1208,
+      "sha256": "6543594a9f37540c6f12725539cf06039828ef95306993c7d42b2e1ced869705"
+    },
+    {
+      "path": "pileup.residual.f32",
+      "bytes": 19200,
+      "sha256": "2c4f08cad88e4e9fb07d8b9dbbc8617f14fb412689abd027cf552562c728190a"
+    },
+    {
+      "path": "pileup.wav",
+      "bytes": 192044,
+      "sha256": "cd70db4f792d97dd105398c36151c49b437d06b2115df81cef27e5a488026e8e"
+    }
+  ],
+  "index_sha256": "ecd1461452a45df9ec12de27adadbc4f8852ab29015e1308731f6491933eeb6e",
+  "url": "https://github.com/kg7hf/modem-core/releases/download/testdata-cw-reference-v1/cw-reference-v1.zip"
+}

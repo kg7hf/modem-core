@@ -32,7 +32,8 @@ namespace modem::common
 // duplicate rate/modulation decisions in platform code.
 // Serial-tone FEC profiles below: 75/600/1200/2400 = rate 1/2 (75 then Walsh-
 // spreads, orthogonal_spreading_factor 32); 150 = repeat4 and 300 = repeat2 (the
-// two REPETITION modes, summed on receive); 4800 = uncoded.
+// two REPETITION modes, summed on receive); 4800 = uncoded. 75 (Walsh) is the one
+// serial-tone mode the turbo/SISO path does not support.
 constexpr std::array<WaveformDescriptor, 16> descriptors{{
     {WaveformFamily::serial_tone, DataRate::bps75, Modulation::psk8, FecProfile::k7_rate_half, 2400U, 3U, 2U, 32U, 1U, 0U, 0U},
     {WaveformFamily::serial_tone, DataRate::bps150, Modulation::psk8, FecProfile::k7_rate_half_repeat4, 2400U, 3U, 1U, 1U, 1U, 0U, 0U},
@@ -79,6 +80,7 @@ constexpr std::array<HighRateInterleaverRow, 5> appendix_c_interleavers{{
 // The printed Appendix F tables have a known vertical-row displacement. These
 // reconstructed rows were checked against Table F-IV and are mechanically
 // constrained below to the standard's two-ISB relationship with Appendix C.
+// Independent decode evidence remains a G3/G4 acceptance item.
 constexpr std::array<HighRateInterleaverRow, 4> appendix_f_interleavers{{
     {DataRate::bps9600, 1152U, 1536U, {229U, 805U, 2089U, 5137U, 10273U, 17329U}},
     {DataRate::bps12800, 1536U, 2048U, {363U, 1303U, 3281U, 6985U, 11141U, 28007U}},
@@ -196,9 +198,14 @@ Status validate_structure(const WaveformConfig& config) noexcept
         return {StatusCode::invalid_configuration, "sideband policy is only valid for Appendix F"};
     }
 
-    if (config.family == WaveformFamily::serial_tone && config.data_rate == DataRate::bps4800 && std::get<BodyInterleave>(config.interleaver) != BodyInterleave::zero)
+    if (config.family == WaveformFamily::serial_tone)
     {
-        return {StatusCode::invalid_configuration, "4800-bps body waveform requires interleaver bypass"};
+        const auto depth = std::get<BodyInterleave>(config.interleaver);
+        const bool valid_depth = config.data_rate == DataRate::bps4800 ? depth == BodyInterleave::zero : depth == BodyInterleave::short_block || depth == BodyInterleave::long_block;
+        if (!valid_depth)
+        {
+            return {StatusCode::invalid_configuration, "serial-tone interleave does not match the data rate"};
+        }
     }
 
     return Status::success();

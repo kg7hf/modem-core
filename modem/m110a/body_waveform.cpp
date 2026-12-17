@@ -22,19 +22,17 @@ BODY BURST ANATOMY
 
   INPUT  : (encode) payload bits + BodyBlockPlan; (decode) received symbols + plan.
   OUTPUT : transmitted tribits / audio; or soft metrics / info bits / payload octets.
-  DEPENDS: fec, interleaver, demapper, scrambler, timing_recovery (RRC taps).
+  DEPENDS: fec, interleaver, demapper, scrambler, synchronization (RRC taps).
 
 KEY FUNCTIONS
 -------------
   body_block_plan()          THE per-mode geometry table (read this first).
   encode_body_block()        FEC -> interleave -> map+whiten + insert probes.
-  decode_body_block()        mirror: received symbols back to information bits.
+  extract_soft_data()        mirror: dewhiten + soft-demap, skip probes.
   body_block_soft_metrics()  extract+deinterleave+repetition-combine (no Viterbi), so
                              the receiver can run ONE continuous Viterbi over the burst.
   append_body_eom_and_flush / find_body_eom / pack_body_payload   framing + payload.
   BodyAudioStreamModulator   RRC pulse-shape + 1800 Hz upconvert (stateful, windowed).
-  The receive side (decode_body_block, body_block_soft_metrics, find_body_eom,
-  pack_body_payload) is declared in the header; it arrives with the receiver series.
 
 Teaching walkthrough: modem/m110a/body-waveform-and-scrambler-explainer.md
 ================================================================================
@@ -80,6 +78,8 @@ using ::modem::common::round_to;
 using ::modem::common::shift_in_bit;
 using ::modem::common::Status;
 using ::modem::common::StatusCode;
+using ::modem::common::two_pi;
+using ::modem::common::viterbi_decode_rate_half;
 using ::modem::common::WaveformConfig;
 using ::modem::common::WaveformFamily;
 using ::modem::common::with_bit;
@@ -149,6 +149,112 @@ static Status encode_coded_bits(BitSpan information_bits, const BodyBlockPlan& p
     return Status::success();
 }
 
+// -----------------------------------------------------------------------------
+// extract_soft_data  (receive mirror of encode_body_block's mapping)
+// -----------------------------------------------------------------------------
+// 50K view: Turn one received block's symbols into interleaved-order soft bits.
+// Detailed view: For each frame, derotate the unknown data symbols by the data-
+//   randomizer tribit (dewhiten) and soft-demap them (psk8_soft_demapper), and SKIP
+//   the known probe symbols (they were the equalizer's, not payload). 75 bps
+//   correlates against the 4 candidate dibits over 32 chips.
+// 5th-grade view: Un-shuffle the secret voice, read each data symbol's confidence,
+//   and ignore the checkpoint phrases.
+// -----------------------------------------------------------------------------
+static Status extract_soft_data(IQSampleSpan received, const BodyBlockPlan& plan, std::span<float> soft_bits) noexcept
+{
+    if (received.size() != plan.transmitted_symbols || soft_bits.size() < plan.coded_bits)
+    {
+        return {StatusCode::invalid_argument, "body receive buffers do not match block plan"};
+    }
+
+    BodyDataRandomizer randomizer;
+    std::size_t received_index{};
+    std::size_t soft_index{};
+
+    if (plan.mode.data_rate == DataRate::bps75)
+    {
+        for (std::size_t dibit = 0U; dibit < plan.data_channel_symbols; ++dibit)
+        {
+            std::array<float, 4> candidate_costs{};
+            const bool exceptional_set = dibit + 1U == plan.data_channel_symbols;
+
+            for (std::uint8_t candidate = 0U; candidate < 4U; ++candidate)
+            {
+                auto candidate_randomizer = randomizer;
+                float cost{};
+
+                for (std::size_t spread = 0U; spread < 32U; ++spread)
+                {
+                    const auto expected = tribit_add(body_75_spread_tribit(candidate, exceptional_set, spread), candidate_randomizer.next_tribit());
+                    const auto reference = psk8_symbol(expected);
+                    const auto error = received[received_index + spread] - reference;
+                    cost += std::norm(error);
+                }
+
+                candidate_costs[candidate] = cost;
+            }
+
+            for (std::uint8_t bit = 0U; bit < 2U; ++bit)
+            {
+                float zero_cost = candidate_costs[0];
+                float one_cost = candidate_costs[0];
+                bool zero_set = false;
+                bool one_set = false;
+
+                for (std::uint8_t candidate = 0U; candidate < 4U; ++candidate)
+                {
+                    const bool value = ((candidate >> (1U - bit)) & 1U) != 0U;
+                    auto& target = value ? one_cost : zero_cost;
+                    auto& set = value ? one_set : zero_set;
+
+                    if (!set || candidate_costs[candidate] < target)
+                    {
+                        target = candidate_costs[candidate];
+                        set = true;
+                    }
+                }
+
+                soft_bits[soft_index++] = one_cost - zero_cost;
+            }
+
+            for (std::size_t spread = 0U; spread < 32U; ++spread)
+            {
+                randomizer.advance();
+            }
+
+            received_index += 32U;
+        }
+
+        return Status::success();
+    }
+
+    const auto frames = plan.data_channel_symbols / plan.unknown_symbols_per_probe;
+
+    for (std::size_t frame = 0U; frame < frames; ++frame)
+    {
+        for (std::size_t symbol = 0U; symbol < plan.unknown_symbols_per_probe; ++symbol)
+        {
+            const auto derotated = received[received_index++] * std::conj(psk8_symbol(randomizer.next_tribit()));
+            const auto status = psk8_soft_demapper(derotated, plan.information_bits_per_channel_symbol, soft_bits.subspan(soft_index, plan.information_bits_per_channel_symbol));
+
+            if (!status.is_ok())
+            {
+                return status;
+            }
+
+            soft_index += plan.information_bits_per_channel_symbol;
+        }
+
+        for (std::size_t symbol = 0U; symbol < plan.known_symbols_per_probe; ++symbol)
+        {
+            randomizer.advance();
+            ++received_index;
+        }
+    }
+
+    return soft_index == plan.coded_bits ? Status::success() : Status{StatusCode::internal_error, "body soft extraction count mismatch"};
+}
+
 BodyModeRecognition recognize_body_designators(std::uint8_t d1, std::uint8_t d2, bool long_preamble) noexcept
 {
     if ((d1 == 5U && (d2 == 6U || d2 == 7U)) || (d1 == 7U && d2 == 7U))
@@ -172,9 +278,12 @@ BodyModeRecognition recognize_body_designators(std::uint8_t d1, std::uint8_t d2,
 
 // body_block_plan, body_designators, find_designator_row, and the preamble-symbol
 // counts are constexpr in body_waveform.hpp so the whole geometry table folds at
-// compile time (see body_scratch_max). The rate notes: 150 (x4) and 300 (x2) are the
-// rate-1/2 REPETITION modes whose repeated coded copies body_block_soft_metrics sums;
-// 600/1200/2400 are plain rate 1/2; 75 is Walsh orthogonal spreading; 4800 is uncoded.
+// compile time (see body_scratch_max). The repetition-mode notes that used to live
+// here: 150 (x4) and 300 (x2) are the rate-1/2 REPETITION modes whose repeated coded
+// copies body_block_soft_metrics sums, and the modes the optional exact log-MAP SISO
+// lever helps (opt-in, default-off);
+// 600/1200/2400 are plain rate 1/2; 75 is Walsh orthogonal spreading (turbo/SISO
+// unsupported); 4800 is uncoded.
 
 std::uint8_t body_channel_symbol_tribit(unsigned channel_symbol, std::size_t spread_index) noexcept
 {
@@ -274,8 +383,8 @@ Status encode_body_block(BitSpan information_bits, const BodyBlockPlan& plan, Bo
 // Detailed view: encode_coded_bits (rate 1/2 x reps, threading BodyEncodeState) ->
 //   body_interleave -> for each frame emit the unknown data symbols (modified-Gray
 //   mapped + data-randomizer whitening) then the known probe symbols; the last two
-//   frames' probes carry D1 then D2 for mid-body mode re-ID. 75 bps takes the Walsh
-//   path. Its receive mirror, decode_body_block, is declared in the header.
+//   frames' probes carry D1, then D2, for mid-body mode re-ID. 75 bps takes the
+//   Walsh path. Exact mirror of extract_soft_data.
 // 5th-grade view: Encode the words, shuffle them, add the secret voice-shuffle, and
 //   drop in the memorized checkpoint phrases.
 // -----------------------------------------------------------------------------
@@ -353,6 +462,144 @@ Status encode_body_block(BitSpan information_bits, const BodyBlockPlan& plan, Bo
     }
 
     return bit_index == plan.coded_bits && written == plan.transmitted_symbols ? Status::success() : Status{StatusCode::internal_error, "body transmit count mismatch"};
+}
+
+Status decode_body_block(IQSampleSpan received_symbols, const BodyBlockPlan& plan, BodyDecodeScratch scratch, MutableBitSpan information_bits) noexcept
+{
+    BodyDecodeState state{};
+    return decode_body_block(received_symbols, plan, scratch, information_bits, state);
+}
+
+Status body_block_soft_metrics(IQSampleSpan received_symbols, const BodyBlockPlan& plan, BodyDecodeScratch scratch, std::span<float> rate_half_soft) noexcept
+{
+    if (scratch.interleaved_soft.size() < plan.coded_bits || scratch.coded_soft.size() < plan.coded_bits || scratch.interleaver_matrix.size() < plan.coded_bits ||
+        received_symbols.size() != plan.transmitted_symbols || plan.mode.data_rate == DataRate::bps4800 || rate_half_soft.size() < plan.information_bits * 2U)
+    {
+        return {StatusCode::invalid_argument, "body soft-metric buffers do not match block plan"};
+    }
+
+    const auto extract_status = extract_soft_data(received_symbols, plan, scratch.interleaved_soft);
+
+    if (!extract_status.is_ok())
+    {
+        return extract_status;
+    }
+
+    const WaveformConfig config{WaveformFamily::serial_tone, plan.mode.data_rate, plan.mode.interleave, ChannelSidebandPolicy::detect};
+    const auto interleaver = interleaver_for(config);
+
+    if (!interleaver)
+    {
+        return interleaver.error();
+    }
+
+    const auto deinterleave_status =
+        body_deinterleave_soft(scratch.interleaved_soft.first(plan.coded_bits), scratch.interleaver_matrix, scratch.coded_soft.first(plan.coded_bits), interleaver.value());
+
+    if (!deinterleave_status.is_ok())
+    {
+        return deinterleave_status;
+    }
+
+    for (std::size_t information_index = 0U; information_index < plan.information_bits; ++information_index)
+    {
+        float t1{};
+        float t2{};
+        const auto base = information_index * 2U * plan.fec_pair_repetitions;
+
+        for (std::size_t repeat = 0U; repeat < plan.fec_pair_repetitions; ++repeat)
+        {
+            t1 += scratch.coded_soft[base + repeat * 2U];
+            t2 += scratch.coded_soft[base + repeat * 2U + 1U];
+        }
+
+        rate_half_soft[information_index * 2U] = t1;
+        rate_half_soft[information_index * 2U + 1U] = t2;
+    }
+
+    return Status::success();
+}
+
+Status decode_body_block(IQSampleSpan received_symbols, const BodyBlockPlan& plan, BodyDecodeScratch scratch, MutableBitSpan information_bits, BodyDecodeState& state) noexcept
+{
+    if (information_bits.size() != plan.information_bits || scratch.interleaved_soft.size() < plan.coded_bits || scratch.coded_soft.size() < plan.coded_bits ||
+        scratch.interleaver_matrix.size() < plan.coded_bits || received_symbols.size() != plan.transmitted_symbols)
+    {
+        return {StatusCode::invalid_argument, "body decode buffers do not match block plan"};
+    }
+
+    if (plan.mode.data_rate == DataRate::bps4800)
+    {
+        const auto extract_status = extract_soft_data(received_symbols, plan, scratch.interleaved_soft);
+
+        if (!extract_status.is_ok())
+        {
+            return extract_status;
+        }
+
+        const WaveformConfig config{WaveformFamily::serial_tone, plan.mode.data_rate, plan.mode.interleave, ChannelSidebandPolicy::detect};
+        const auto interleaver = interleaver_for(config);
+
+        if (!interleaver)
+        {
+            return interleaver.error();
+        }
+
+        const auto deinterleave_status =
+            body_deinterleave_soft(scratch.interleaved_soft.first(plan.coded_bits), scratch.interleaver_matrix, scratch.coded_soft.first(plan.coded_bits), interleaver.value());
+
+        if (!deinterleave_status.is_ok())
+        {
+            return deinterleave_status;
+        }
+
+        for (std::size_t index = 0U; index < plan.information_bits; ++index)
+        {
+            information_bits[index] = scratch.coded_soft[index] < 0.0F ? 1U : 0U;
+        }
+
+        return Status::success();
+    }
+
+    if (scratch.rate_half_soft.size() < plan.information_bits * 2U || scratch.survivors.size() < plan.information_bits * 64U)
+    {
+        return {StatusCode::buffer_too_small, "body Viterbi scratch too small"};
+    }
+
+    const auto metrics_status = body_block_soft_metrics(received_symbols, plan, scratch, scratch.rate_half_soft.first(plan.information_bits * 2U));
+
+    if (!metrics_status.is_ok())
+    {
+        return metrics_status;
+    }
+
+    const auto decode_status =
+        viterbi_decode_rate_half(scratch.rate_half_soft.first(plan.information_bits * 2U), information_bits, scratch.survivors.first(plan.information_bits * 64U), state.fec_state);
+
+    if (!decode_status.is_ok())
+    {
+        return decode_status;
+    }
+
+    // Re-encoding the decoded bits advances the register for the next block and, against
+    // the hard decisions of the received code bits (positive means 0, T1 before T2),
+    // counts the block's own quality figure (BodyDecodeState::coded_bit_mismatches).
+    ConvolutionalEncoderK7 encoder(state.fec_state);
+    const auto received = scratch.rate_half_soft;
+    std::size_t received_index = 0U;
+
+    for (const auto bit : information_bits)
+    {
+        const auto pair = encoder.push(bit);
+        const std::uint8_t received_t1 = received[received_index] < 0.0F ? 1U : 0U;
+        const std::uint8_t received_t2 = received[received_index + 1U] < 0.0F ? 1U : 0U;
+        state.coded_bit_mismatches += (pair.t1 != received_t1 ? 1U : 0U) + (pair.t2 != received_t2 ? 1U : 0U);
+        received_index += 2U;
+    }
+
+    state.coded_bits_compared += information_bits.size() * 2U;
+    state.fec_state = encoder.state();
+    return Status::success();
 }
 
 // -----------------------------------------------------------------------------
@@ -531,6 +778,72 @@ Status BodyAudioStreamModulator::render_window(BitSpan symbols, std::size_t firs
         {
             mCarrierIndex = 0U;
         }
+    }
+
+    return Status::success();
+}
+
+std::size_t body_eom_errors_at(BitSpan bits, std::size_t first) noexcept
+{
+    if (first + body_eom_bits > bits.size())
+    {
+        return body_eom_bits + 1U;
+    }
+
+    std::size_t errors{};
+
+    for (std::size_t bit = 0U; bit < body_eom_bits; ++bit)
+    {
+        if ((bits[first + bit] & 1U) != ((body_eom_word >> (body_eom_bits - bit - 1U)) & 1U))
+        {
+            ++errors;
+        }
+    }
+
+    return errors;
+}
+
+BodyEomMatch find_body_eom(BitSpan bits) noexcept
+{
+    BodyEomMatch best{bits.size(), body_eom_bits + 1U};
+
+    for (std::size_t first = 0U; first + body_eom_bits <= bits.size(); ++first)
+    {
+        const auto errors = body_eom_errors_at(bits, first);
+
+        if (errors < best.bit_errors)
+        {
+            best = {first, errors};
+
+            if (errors == 0U)
+            {
+                break;
+            }
+        }
+    }
+
+    return best;
+}
+
+Status pack_body_payload(BitSpan bits, std::size_t first_octet, MutableBitSpan octets) noexcept
+{
+    const auto whole_octets = bits.size() / 8U;
+
+    if (first_octet > whole_octets || octets.size() > whole_octets - first_octet)
+    {
+        return {StatusCode::buffer_too_small, "payload bits do not cover the requested octets"};
+    }
+
+    for (std::size_t index = 0U; index < octets.size(); ++index)
+    {
+        std::uint8_t octet{};
+
+        for (std::size_t bit = 0U; bit < 8U; ++bit)
+        {
+            octet = with_bit(octet, bit, (bits[(first_octet + index) * 8U + bit] & 1U) != 0U); // fills from zero
+        }
+
+        octets[index] = octet;
     }
 
     return Status::success();
