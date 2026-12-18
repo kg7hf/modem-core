@@ -128,6 +128,13 @@ inline constexpr std::size_t ale_max_frame_elements = 20U;
 // Missing words tolerated inside one transmission before it is declared over.
 inline constexpr std::size_t ale_frame_gap_words = 4U;
 
+// Allow up to half a word of timing error around the next slot. The
+// assembler uses the tracker index. The live framer also checks the
+// input clock because that index restarts on a fresh acquisition.
+// In a group call, spacing distinguishes a REP leading a new member
+// from the identical REP continuing an address after a lost DATA.
+inline constexpr std::size_t ale_adjacent_word_limit_symbols = ale_symbols_per_word + (ale_symbols_per_word / 2U);
+
 // What a word the receiver could not decode adds to a frame's coarse BER (A.5.4.1.1): the maximum
 // of the 0..48 scale, because a word with an uncorrectable half has its non-unanimous votes
 // discarded and 48 added in their place.
@@ -187,7 +194,8 @@ struct Ale2GFrameElement
 
     // Chain integrity, also used by addressed-call handling. A lone unpadded
     // conclusion can be a legitimate short reply, so this does not require an
-    // observed end. Sounding publication additionally checks end_unconfirmed.
+    // observed end. The reception framer additionally checks end_unconfirmed
+    // for the destination of a call and the origin of a sounding.
     [[nodiscard]] bool complete() const noexcept { return !chain_broken && !truncated && (length > 0U); }
 };
 
@@ -277,7 +285,7 @@ private:
     // Close/coalesce the preceding element, then admit the next lead within capacity.
     void append_lead(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept;
     void append_continuation(std::uint32_t word24, Ale2GWordType type) noexcept;
-    [[nodiscard]] bool has_word_gap(const Ale2GReceivedWord& word) const noexcept;
+    void check_word_spacing(const Ale2GReceivedWord& word, bool starts_element) noexcept;
     void observe_element_boundary(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept;
 
     Ale2GReceivedFrame mCurrent{};

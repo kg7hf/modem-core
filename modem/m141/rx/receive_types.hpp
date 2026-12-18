@@ -50,11 +50,9 @@ enum class Ale2GEngine : std::uint8_t
     soft_cross_word
 };
 
-// Cross-word combining: how clean a single-word decode must be, in re-encode
-// mismatches, before it is allowed to CONTRADICT the accumulated word and reset the
-// accumulator. A clean slot showing a different word means the transmission moved on;
-// a dirty slot showing a different word is just a bad slot and must not destroy the
-// accumulated evidence.
+// Cross-word combining: a different word this clean resets the accumulator
+// outright. A noisier change must beat the accumulated word on this slot's
+// tones and fit within the tracking residual limit.
 inline constexpr std::uint8_t ale_cross_word_reset_mismatches = 8U;
 
 // How many words must have accumulated before the combined hypothesis is preferred to
@@ -101,6 +99,21 @@ struct Ale2GReceivedWord
     std::optional<Ale2GToneSnr> tone_snr{};
 };
 
+// Grace given to word-phase acquisition after symbol timing is acquired, before the
+// alignment is judged wrong and the search runs again.
+//
+// SIZED FROM THE WORST CASE, not chosen. Word-phase acquisition cannot emit until the
+// 49-symbol ring has filled (49), the first acceptable candidate may not appear until
+// the end of the following word period (+49), and a nonzero residual can need
+// another 48 symbols of ranking. A clear match can finish early. Size the
+// grace for the roughly 147 symbols in the slower case. A two-period grace
+// could expire before that decision and restart acquisition.
+//
+// AFTER a lock has been held, this does not apply - loss of lock is the trigger. See
+// receive_stream.cpp: a fixed idle count longer than a transmitter turnaround (Tt, one
+// second) cannot re-acquire between two legs of a handshake.
+inline constexpr std::size_t ale_stream_acquire_symbols = 4U * ale_symbols_per_word;
+
 // Consecutive failed words at the locked phase before word sync is dropped and the
 // receiver re-acquires. Small enough to follow a new transmission quickly, large
 // enough that a couple of badly faded words do not throw away a good lock.
@@ -134,12 +147,10 @@ inline constexpr std::uint8_t ale_default_maximum_vote_disagreements = 32U;
 // It is a policy limit, not a sensitivity guarantee or a BER measurement.
 inline constexpr std::uint8_t ale_default_maximum_symbol_mismatches = 24U;
 
-// The same measure, but applied while ACQUIRING rather than tracking - and much
-// stricter, because a phase once locked is kept.
-//
-// A wrong phase can still decode to a valid codeword pair, especially in a repeated
-// stream. Requiring a cleaner candidate at acquisition reduces the risk of locking
-// to that rotation. Once locked, the looser tracking limit tolerates more damage.
+// Ordinary acquisition limit and the live receiver's clean-word timing threshold.
+// Above it, only a soft candidate with additional support from the combined
+// bit signs can compete for phase (supports_soft_acquisition in word_tracker.cpp).
+// That exception does not qualify a word as clean for timing.
 inline constexpr std::uint8_t ale_acquisition_maximum_mismatches = 10U;
 
 // Everything the receive path can be told, in one place.
@@ -156,7 +167,7 @@ struct Ale2GReceiveOptions
     // Non-unanimous 2/3 votes a word may show and still be believed, out of 48.
     std::uint8_t maximum_vote_disagreements{ale_default_maximum_vote_disagreements};
 
-    // Re-encode residual a word may show while TRACKING, out of 49.
+    // Ceiling on re-encode residual, out of 49. Acquisition also applies stricter limits.
     std::uint8_t maximum_symbol_mismatches{ale_default_maximum_symbol_mismatches};
 
     // Which decoder runs. See Ale2GEngine.

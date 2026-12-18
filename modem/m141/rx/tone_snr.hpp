@@ -79,9 +79,9 @@ inline constexpr std::size_t ale_snr_thaw_quiet_blocks = 56U;
 // 48-symbol late-delivery window), so a weak-but-decoding sounding never thaws.
 inline constexpr std::uint64_t ale_snr_thaw_word_silence_samples = 98U * ale_samples_per_symbol;
 // The chosen snapshot must be at most this old at the first accepted word's start.
-inline constexpr std::uint64_t ale_snr_baseline_maximum_age_samples = 2U * 48'000U;
+inline constexpr std::uint64_t ale_snr_baseline_maximum_age_samples = std::uint64_t{2U} * ale_audio_sample_rate_hz.hertz();
 // A frozen baseline serves a long burst at most this long; past it, unknown until quiet.
-inline constexpr std::uint64_t ale_snr_freeze_lifetime_samples = 120U * 48'000U;
+inline constexpr std::uint64_t ale_snr_freeze_lifetime_samples = std::uint64_t{120U} * ale_audio_sample_rate_hz.hertz();
 // Snapshot cadence and history: one per 8 blocks (64 ms), 48 kept (~3 s).
 inline constexpr std::size_t ale_snr_snapshot_interval_blocks = 8U;
 inline constexpr std::size_t ale_snr_snapshot_ring = 48U;

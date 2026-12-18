@@ -162,7 +162,7 @@ public:
     {
         for (std::size_t tone = 0U; tone < ale_tone_count; ++tone)
         {
-            const double cycles = static_cast<double>(ale_cycles_per_symbol(ale_tone_for_symbol(static_cast<std::uint8_t>(tone))));
+            const auto cycles = static_cast<double>(ale_cycles_per_symbol(ale_tone_for_symbol(static_cast<std::uint8_t>(tone))));
             const double step = (2.0 * std::numbers::pi * cycles) / static_cast<double>(ale_samples_per_symbol);
             mRotateReal[tone] = std::cos(step);
             mRotateImaginary[tone] = std::sin(step);
@@ -170,7 +170,7 @@ public:
             for (std::size_t index = 0U; index < ale_samples_per_symbol; ++index)
             {
                 const double angle = step * static_cast<double>(index);
-                const double sample = static_cast<double>(audio[first + index]);
+                const auto sample = static_cast<double>(audio[first + index]);
                 mReal[tone] += sample * std::cos(angle);
                 mImaginary[tone] -= sample * std::sin(angle);
             }

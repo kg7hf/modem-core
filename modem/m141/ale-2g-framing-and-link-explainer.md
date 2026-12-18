@@ -79,11 +79,33 @@ TIS[HFN] TIS[HFN] then silence      -> sounding HFN
 TIS[N4T] DATA[CW@] TIS[N4T] silence -> sounding N4TCW
 ```
 
+I check the spacing of AMD words as well. If the sender transmits
+`CMD[QSY] DATA[ 14] REP[285] TIS[KG7]` and the DATA word fades out, the
+surviving characters spell `QSY285`. A peer can start with REP, but the
+extra 49 symbols before REP expose the loss. A missing word between the
+last received triplet and TIS can hide the end of the message. Both cases
+produce a partial reception. A missed scanning repeat before CMD leaves
+the message intact.
+
 `complete()` keeps its existing chain-integrity meaning for addressed calls and
-replies. A valid reply from `KM4CZU` or another 3/6/9/12-character address can end
+replies. The reception decoder also checks the selected addresses
+against Basic-38 and the special address patterns. An invalid identity stays
+visible as a partial reception. The check cannot identify a wrong address
+that happens to be legal.
+
+Suppose I hear TO `K3X`, miss one word and then hear TIS. The missing
+word could have been another TO `K3X` or the `YZ@` at the end of `K3XYZ`.
+Both calls can begin with several identical scanning words. I show what I
+heard as a partial reception and withhold the call from the station, even
+if it accepts a lost leading repeat. That costs a real call to `K3X` when
+the fade took only a repeat. An adjacent TIS or CMD confirms the end of
+a three-character destination. A padded address already carries its own end.
+
+A valid reply from `KM4CZU` or another 3/6/9/12-character address can end
 without fill or a repeated conclusion. A lost tail and that valid reply cannot
-always be distinguished from received words alone. This correction therefore
-requires the extra end check for **soundings**, not all addressed traffic. A lone
+always be distinguished from received words alone. I check for an observed end
+on a sounding origin and a call destination. The final origin of an addressed
+reply keeps its existing rule. A lone
 unpadded 3/6/9/12-character sounding remains visible as a partial reception;
 repeated short soundings, padded addresses and maximum-length addresses remain
 usable. No callsign-length blacklist or contact-list inference is used.

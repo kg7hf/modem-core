@@ -4,6 +4,7 @@
 #include "modem/m141/rx/frame_assembler.hpp"
 
 #include "modem/common/convert.hpp"
+#include "modem/m141/orderwire/ale_orderwire.hpp"
 #include "modem/m141/words/ale_address.hpp"
 
 // =============================================================================
@@ -188,16 +189,6 @@ std::size_t Ale2GReceivedFrame::group_members(std::span<const Ale2GFrameElement*
 namespace
 {
 
-// Two words that arrive with no word missing between them are one word period apart, and the
-// receiver places words to within a symbol or two. Anything under one and a half periods is a
-// neighbour; a swallowed word makes it two. Used to tell a REP that LEADS a group member from a REP
-// that continues an address whose DATA word was lost: the two are bit-identical, and the silence
-// where the lost word should have been is the only thing that separates them.
-[[nodiscard]] constexpr std::size_t adjacent_word_limit_symbols() noexcept
-{
-    return ale_symbols_per_word + (ale_symbols_per_word / 2U);
-}
-
 // Whether `shorter` is the front of `longer`. An address heard as its first word only (a scanning
 // call word) or with a lost tail is a PREFIX of the whole address, and is not a second address.
 [[nodiscard]] bool is_prefix_of(std::string_view shorter, std::string_view longer) noexcept
@@ -253,7 +244,7 @@ bool Ale2GFrameAssembler::leads_unmarked_member(Ale2GWordType type, const Ale2GR
     }
 
     // No word missing before this one: a lost DATA word would leave a word period of silence.
-    return mHavePrevious && (word.symbol_index > mPreviousSymbol) && ((word.symbol_index - mPreviousSymbol) <= adjacent_word_limit_symbols());
+    return mHavePrevious && (word.symbol_index > mPreviousSymbol) && ((word.symbol_index - mPreviousSymbol) <= ale_adjacent_word_limit_symbols);
 }
 
 void Ale2GFrameAssembler::finish_current() noexcept
@@ -467,9 +458,23 @@ void Ale2GFrameAssembler::append_lead(const Ale2GReceivedWord& word, Ale2GWordTy
     }
 }
 
-bool Ale2GFrameAssembler::has_word_gap(const Ale2GReceivedWord& word) const noexcept
+// A gap inside an address breaks its continuation chain. A gap after AMD
+// can also hide its last triplet, even when the next word is a clean TIS.
+// Check before closing the element. A missed scanning repeat before CMD
+// says nothing about the message, and a single-word LQA has no text tail.
+void Ale2GFrameAssembler::check_word_spacing(const Ale2GReceivedWord& word, bool starts_element) noexcept
 {
-    return mHavePrevious && word.symbol_index > mPreviousSymbol && word.symbol_index - mPreviousSymbol > adjacent_word_limit_symbols();
+    if (!mHavePrevious || mCurrent.element_count == 0U || word.symbol_index <= mPreviousSymbol || word.symbol_index - mPreviousSymbol <= ale_adjacent_word_limit_symbols)
+    {
+        return;
+    }
+
+    auto& open = mCurrent.elements[mCurrent.element_count - 1U];
+    const bool message = open.type == Ale2GWordType::cmd;
+    if (message ? ale_is_amd_character(ale_word_character(open.lead_word, 0U)) : !starts_element)
+    {
+        open.chain_broken = true;
+    }
 }
 
 // A decoded adjacent element lead proves where the preceding address ended.
@@ -479,7 +484,7 @@ bool Ale2GFrameAssembler::has_word_gap(const Ale2GReceivedWord& word) const noex
 // element; keep coalescing their counts without certifying them prematurely.
 void Ale2GFrameAssembler::observe_element_boundary(const Ale2GReceivedWord& word, Ale2GWordType type) noexcept
 {
-    if (mCurrent.element_count == 0U || !mHavePrevious || word.symbol_index <= mPreviousSymbol || word.symbol_index - mPreviousSymbol > adjacent_word_limit_symbols())
+    if (mCurrent.element_count == 0U || !mHavePrevious || word.symbol_index <= mPreviousSymbol || word.symbol_index - mPreviousSymbol > ale_adjacent_word_limit_symbols)
     {
         return;
     }
@@ -552,24 +557,19 @@ bool Ale2GFrameAssembler::add(const Ale2GReceivedWord& word) noexcept
     // own continuation (a real station opens its message with REP), never a new member.
     const bool group_member_lead = mCurrent.group_call && mGroupLeading && !mCurrent.has_message && (type == Ale2GWordType::rep) && (mExpectedContinuation == Ale2GWordType::data);
 
-    if (drop_scanning)
+    if (!drop_scanning)
     {
-        // Counted below for duration and gap tracking, but contributes no element.
-    }
-    else if (ale_is_lead_word(type) || group_member_lead)
-    {
-        observe_element_boundary(word, type);
-        append_lead(word, type);
-    }
-    else
-    {
-        // Losing an even number of address continuations preserves DATA/REP phase.
-        // The sample spacing still exposes the hole; later fill cannot repair it.
-        if (mCurrent.element_count != 0U && mCurrent.elements[mCurrent.element_count - 1U].type != Ale2GWordType::cmd && has_word_gap(word))
+        const bool starts_element = ale_is_lead_word(type) || group_member_lead;
+        check_word_spacing(word, starts_element);
+        if (starts_element)
         {
-            mCurrent.elements[mCurrent.element_count - 1U].chain_broken = true;
+            observe_element_boundary(word, type);
+            append_lead(word, type);
         }
-        append_continuation(word.word, type);
+        else
+        {
+            append_continuation(word.word, type);
+        }
     }
 
     ++mCurrent.words;

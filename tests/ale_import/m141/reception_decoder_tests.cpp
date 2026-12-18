@@ -7,12 +7,15 @@
 #include "modem/m141/rx/reception_decoder.hpp"
 
 #include "modem/common/convert.hpp"
+#include "modem/m141/fec/word_coding.hpp"
 #include "modem/m141/modulation/tone_synth.hpp"
 #include "modem/m141/orderwire/ale_lqa.hpp"
 #include "modem/m141/orderwire/ale_orderwire.hpp"
 #include "modem/m141/rx/symbol_timing.hpp"
 #include "modem/m141/rx/tone_detector.hpp"
+#include "modem/m141/rx/word_tracker.hpp"
 #include "modem/m141/words/ale_frame.hpp"
+#include "modem/m141/words/ale_word.hpp"
 #include "tests/ale_import/support/test_channel.hpp"
 
 #include <catch2/catch_approx.hpp>
@@ -380,6 +383,182 @@ TEST_CASE("ALE timing keeps short-input and first-phase tie behavior", "[m141][r
     }
 }
 
+// Change two copies of bit 2 in half A and optionally bit 25 in half
+// B's inverted checks. Both the vote and the soft sum need correction.
+TEST_CASE("ALE acquisition confirms a corrected word with the start of its repeat", "[m141][reception][alignment]")
+{
+    auto address = ale_pack_word(Ale2GWordType::to, 'A', 'B', 'C');
+    auto tones = ale_encode_word(address).symbols;
+    std::array<Ale2GToneEnergies, 2U * ale_symbols_per_word> burst{};
+    const auto repeat = [&]
+    {
+        for (std::size_t i = 0U; i < burst.size(); ++i)
+        {
+            burst[i].energy.fill(1.0F);
+            burst[i].energy[tones[i % ale_symbols_per_word]] = 8.0F;
+        }
+    };
+    const auto corrupt = [&](std::size_t bit)
+    {
+        for (std::size_t copy = 0U; copy < 2U; ++copy)
+        {
+            const auto pos = bit + copy * ale_frame_bit_count;
+            const auto i = pos / ale_bits_per_symbol;
+            burst[i].energy[tones[i]] = 0.5F;
+            burst[i].energy[tones[i] ^ (4U >> (pos % ale_bits_per_symbol))] = 9.0F;
+        }
+    };
+
+    const auto check = [&](std::size_t first_push, unsigned errors_b, std::size_t lead = 0U)
+    {
+        for (const auto engine : {Ale2GEngine::hard, Ale2GEngine::soft, Ale2GEngine::soft_cross_word})
+        {
+            CAPTURE(engine, first_push, errors_b, lead);
+            Ale2GWordTracker tracker{};
+            tracker.configure({.engine = engine, .remove_tone_background = false});
+            Ale2GReceivedWord word{};
+            for (std::size_t i = 0U; i < lead; ++i)
+            {
+                REQUIRE_FALSE(tracker.push({}, word));
+            }
+            for (std::size_t push = 1U; push <= burst.size(); ++push)
+            {
+                const bool emitted = tracker.push(burst[push - 1U], word);
+                REQUIRE(emitted == (push == first_push || push == 98U));
+                CHECK(tracker.in_ranking_period() == (push >= 49U && push < 97U));
+                if (push == first_push)
+                {
+                    CHECK(word.word == address);
+                    CHECK(word.symbol_index == lead + 48U);
+                    CHECK(word.errors_a == 1U);
+                    CHECK(word.errors_b == errors_b);
+                    CHECK(word.symbol_mismatches == 2U + 2U * errors_b);
+                }
+            }
+            CHECK(word.word == address);
+            CHECK(word.symbol_index == lead + 97U);
+        }
+    };
+
+    repeat();
+    corrupt(2U);
+    check(66U, 0U);
+    corrupt(25U);
+    check(66U, 1U);
+
+    // Push 97 can land exactly on the original grace boundary, never past it.
+    constexpr auto latest = ale_stream_acquire_symbols - 97U;
+    check(66U, 1U, latest);
+    check(97U, 1U, latest + 1U);
+
+    // The first 16 fresh tones account for only 48 bits. Check the
+    // stuff bit in the next tone, including the exact 75 percent tie.
+    auto& last = burst[65U].energy;
+    const auto opposite = tones[16U] ^ 4U;
+    last[opposite] = 5.99F;
+    check(66U, 1U);
+    last[opposite] = 6.0F;
+    check(97U, 1U);
+    last[opposite] = 9.0F;
+    check(97U, 1U);
+    last.fill(0.0F);
+    check(97U, 1U);
+
+    // Keep the two terminators together even with a clear repeat.
+    for (const auto type : {Ale2GWordType::twas, Ale2GWordType::tis})
+    {
+        address = ale_pack_word(type, 'A', 'B', 'C');
+        tones = ale_encode_word(address).symbols;
+        repeat();
+        corrupt(2U);
+        corrupt(25U);
+        check(97U, 1U);
+    }
+}
+
+// One common mistake leaves the real word one tone short of a perfect
+// match. Several valid rotations have only six misses. Push a quiet
+// tail so ranking cannot replace the word with a cleaner repeat.
+TEST_CASE("ALE acquisition measures a close rotation on the contiguous overlap", "[m141][reception][alignment]")
+{
+    constexpr auto a0f = ale_pack_word(Ale2GWordType::to, 'A', '0', 'F');
+    constexpr auto short_to = ale_pack_word(Ale2GWordType::to, 'A', '4', '@');
+    constexpr auto ddj = ale_pack_word(Ale2GWordType::to, 'D', 'D', 'J');
+    constexpr auto z1c = ale_pack_word(Ale2GWordType::to, 'Z', '1', 'C');
+    constexpr auto hbm = ale_pack_word(Ale2GWordType::to, 'H', 'B', 'M');
+    constexpr auto narrow = ale_pack_word(Ale2GWordType::to, '3', 'N', 'J');
+    using Window = std::array<Ale2GToneEnergies, ale_symbols_per_word>;
+    const auto make_window = [](std::uint32_t address)
+    {
+        Window window{};
+        const auto tones = ale_encode_word(address).symbols;
+        for (std::size_t i = 0U; i < window.size(); ++i)
+        {
+            window[i].energy.fill(1.0F);
+            window[i].energy[tones[i]] = 8.0F;
+        }
+        window[1].energy[tones[1]] = 7.0F;
+        window[2].energy[tones[2] ^ 1U] = 9.0F;
+        return window;
+    };
+
+    for (const auto engine : {Ale2GEngine::hard, Ale2GEngine::soft, Ale2GEngine::soft_cross_word})
+    {
+        const auto check = [engine](const Window& window, std::uint32_t expected, bool early)
+        {
+            CAPTURE(engine, expected, early);
+            Ale2GWordTracker tracker{};
+            tracker.configure({.engine = engine, .remove_tone_background = false});
+            Ale2GReceivedWord word{};
+            constexpr auto last = ale_symbols_per_word - 1U;
+            const auto due = early ? last : 2U * last;
+            for (std::size_t i = 0U; i <= 2U * last; ++i)
+            {
+                const auto symbol = i <= last ? window[i] : Ale2GToneEnergies{};
+                REQUIRE(tracker.push(symbol, word) == (i == due));
+                CHECK(tracker.in_ranking_period() == (i >= last && i < 2U * last));
+            }
+            CHECK(word.word == expected);
+            CHECK(word.symbol_index == last);
+            CHECK(word.symbol_mismatches == 1U);
+        };
+        check(make_window(a0f), a0f, true);
+        check(make_window(short_to), short_to, true);
+        check(make_window(ddj), ddj, true);
+
+        // A second cut on the seven-miss boundary keeps the word
+        // in ranking, whether it appears before or after the six.
+        check(make_window(hbm), hbm, false);
+        check(make_window(z1c), z1c, false);
+
+        // Both aliases beat the shifted tones. One is FROM and the
+        // other is TO with a control character in the address.
+        check(make_window(0x942E6DU), 0x942E6DU, false);
+        check(make_window(0x5248B0U), 0x5248B0U, false);
+
+        // A0F and its cut at 15 differ at 7, 23, 24, 39 and 40.
+        // The mean peak is eight. Only the last four differences count
+        // towards the overlap lead. A tie at 16 must wait.
+        const auto rival = ale_encode_word(0x941A11U).symbols;
+        auto close = make_window(a0f);
+        for (const auto i : {23U, 24U, 39U, 40U})
+        {
+            close[i].energy[rival[i - 15U]] = 4.0F;
+        }
+        check(close, a0f, false);
+        close[23].energy[rival[8]] = 3.75F;
+        check(close, a0f, true);
+        close[7].energy[rival[41]] = 6.0F;
+        check(close, a0f, false);
+
+        // 3NJ has just one distinguishing tone after the cut at 24.
+        // Even a single large peak cannot establish the alignment.
+        auto spike = make_window(narrow);
+        spike[36].energy[ale_encode_word(narrow).symbols[36]] = 32.0F;
+        check(spike, narrow, false);
+    }
+}
+
 TEST_CASE("ALE word receptions preserve full addresses and typed AMD and LQA", "[m141][reception]")
 {
     Capture capture;
@@ -437,6 +616,71 @@ TEST_CASE("ALE word receptions preserve full addresses and typed AMD and LQA", "
     CHECK(unknown.kind == Ale2GCommandKind::unknown);
     CHECK_FALSE(unknown.valid);
     CHECK(unknown.raw_word == unsupported);
+}
+
+TEST_CASE("A missing AMD word cannot turn a longer message into valid shorter text", "[m141][reception][amd]")
+{
+    // A peer can start with DATA or REP. Neither the phase of the first
+    // continuation nor the final TIS can prove that all triplets arrived.
+    enum class Loss : std::uint8_t
+    {
+        none,
+        first_triplet_after_cmd,
+        final_triplet,
+        two_consecutive
+    };
+    for (const auto first : {Ale2GWordType::data, Ale2GWordType::rep})
+    {
+        for (const auto loss : {Loss::none, Loss::first_triplet_after_cmd, Loss::final_triplet, Loss::two_consecutive})
+        {
+            CAPTURE(first, loss);
+            Capture capture{true};
+            Ale2GReceptionFramer framer;
+            framer.bind(capture);
+            WordFeeder feed{framer};
+            feed.word(ale_pack_word(Ale2GWordType::to, 'A', 'B', 'C'));
+            feed.skip(1U); // A missing scan repeat does not spoil a later message.
+            feed.word(ale_pack_word(Ale2GWordType::to, 'A', 'B', 'C'));
+            feed.word(ale_pack_word(Ale2GWordType::cmd, 'Q', 'S', 'Y'));
+            if (loss == Loss::first_triplet_after_cmd)
+            {
+                feed.skip(1U);
+            }
+            else
+            {
+                feed.word(ale_pack_word(first, ' ', '1', '4'));
+            }
+            if (loss == Loss::final_triplet)
+            {
+                feed.skip(1U); // Last continuation lost before the conclusion.
+            }
+            else
+            {
+                const auto next = first == Ale2GWordType::data ? Ale2GWordType::rep : Ale2GWordType::data;
+                if (loss == Loss::two_consecutive)
+                {
+                    feed.skip(2U); // Two lost words preserve the alternation.
+                }
+                feed.word(ale_pack_word(next, '2', '8', '5'));
+            }
+            feed.word(ale_pack_word(Ale2GWordType::tis, 'K', 'G', '7'));
+            framer.flush();
+            REQUIRE(framer.status().is_ok());
+            REQUIRE(capture.count == 1U);
+            const auto& event = capture.entries.front();
+            REQUIRE(event.detail.command_count == 1U);
+            const auto& command = event.detail.commands.front();
+            CHECK(command.kind == Ale2GCommandKind::amd);
+            CHECK(command.valid == (loss == Loss::none));
+            CHECK(event.detail.chain_broken == (loss != Loss::none));
+            CHECK(event.kind == (loss == Loss::none ? Ale2GReceptionKind::call : Ale2GReceptionKind::partial_frame));
+            CHECK(capture.delivered_count == (loss == Loss::none ? 1U : 0U));
+            if (loss == Loss::none)
+            {
+                CHECK(std::string_view{command.text.data()} == "QSY 14285");
+            }
+        }
+    }
 }
 
 TEST_CASE("A word the receiver could not decode counts 48 in the frame's coarse BER (A.5.4.1.1)", "[m141][reception][ber]")
@@ -539,6 +783,110 @@ TEST_CASE("ALE reception estimates SNR from symbol-weighted linear powers", "[m1
     CHECK_FALSE(capture.entries[1].detail.estimated_snr.has_value());
     REQUIRE(capture.entries[1].detail.local_quality);
     CHECK(capture.entries[1].detail.local_quality->mean_vote_disagreements == 5U);
+}
+
+TEST_CASE("A destination prefix before a gap cannot authorize a reply", "[m141][reception][addresses]")
+{
+    const auto check = [](std::uint32_t to, bool gap, bool deliver)
+    {
+        CAPTURE(to, gap, deliver);
+        Capture capture;
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        WordFeeder feed{framer};
+        feed.word(to);
+        feed.word(to);
+        if (gap)
+        {
+            feed.skip(1U);
+        }
+        feed.word(ale_pack_word(Ale2GWordType::tis, 'K', 'N', '4'));
+        framer.flush();
+
+        REQUIRE(capture.count == 1U);
+        CHECK(capture.entries.front().detail.destination_complete == deliver);
+        CHECK(capture.delivered_count == (deliver ? 1U : 0U));
+    };
+
+    constexpr auto prefix = ale_pack_word(Ale2GWordType::to, 'N', '2', 'D');
+    check(prefix, true, false); // DATA X@@ could have completed N2DX.
+    check(prefix, false, true);
+    check(ale_pack_word(Ale2GWordType::to, 'C', '9', '@'), true, true);
+}
+
+TEST_CASE("Recovery after an orphan requires an observed destination end", "[m141][reception][addresses]")
+{
+    for (const bool with_message : {false, true})
+    {
+        for (const bool lost_tail : {false, true})
+        {
+            CAPTURE(with_message, lost_tail);
+            Capture capture{true};
+            Ale2GReceptionFramer framer;
+            framer.bind(capture);
+            WordFeeder feed{framer};
+            // Join on the tail of an earlier repeat. The next TO could be
+            // either the whole K3X address or just the start of K3XYZ.
+            feed.word(ale_pack_word(Ale2GWordType::data, 'Y', 'Z', '@'));
+            feed.word(ale_pack_word(Ale2GWordType::to, 'K', '3', 'X'));
+            if (lost_tail)
+            {
+                feed.skip(1U);
+            }
+            if (with_message)
+            {
+                feed.word(ale_pack_word(Ale2GWordType::cmd, 'Q', 'S', 'Y'));
+            }
+            feed.word(ale_pack_word(Ale2GWordType::tis, 'N', '5', 'P'));
+            framer.flush();
+
+            REQUIRE(capture.count == 1U);
+            const auto& event = capture.entries.front();
+            CHECK(event.kind == Ale2GReceptionKind::partial_frame);
+            CHECK(event.detail.acquired_mid_chain);
+            CHECK(event.destination == "K3X");
+            CHECK(event.detail.destination_complete == !lost_tail);
+            CHECK(capture.delivered_count == (lost_tail ? 0U : 1U));
+        }
+    }
+}
+
+TEST_CASE("An invalid ALE address cannot authorize delivery even after a clean call", "[m141][reception][addresses]")
+{
+    const auto check = [](std::uint32_t to, std::uint32_t from, bool valid_to, bool valid_from)
+    {
+        CAPTURE(to, from);
+        Capture capture{true};
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        WordFeeder feed{framer};
+        feed.word(to);
+        feed.word(ale_pack_word(Ale2GWordType::cmd, 'T', 'E', 'S'));
+        feed.word(from);
+        framer.flush();
+
+        REQUIRE(capture.count == 1U);
+        const auto& event = capture.entries.front();
+        const bool complete = valid_to && valid_from;
+        CHECK(event.detail.destination_complete == valid_to);
+        CHECK(event.detail.origin_complete == valid_from);
+        REQUIRE(event.detail.command_count == 1U);
+        CHECK(event.detail.commands.front().valid == complete);
+        CHECK(event.kind == (complete ? Ale2GReceptionKind::call : Ale2GReceptionKind::partial_frame));
+        CHECK(capture.delivered_count == (complete ? 1U : 0U));
+        CHECK(event.detail.raw_words.at(2U) == from);
+    };
+
+    constexpr auto destination = ale_pack_word(Ale2GWordType::to, 'A', 'B', 'C');
+    constexpr auto origin = ale_pack_word(Ale2GWordType::tis, 'K', 'G', '7');
+    check(destination, ale_pack_word(Ale2GWordType::tis, 'K', 'E', 'w'), true, false);
+    check(destination, ale_pack_word(Ale2GWordType::tis, 'K', 'G', '\t'), true, false);
+    check(ale_pack_word(Ale2GWordType::to, 'A', '!', 'C'), origin, false, true);
+    check(ale_pack_word(Ale2GWordType::to, '@', '?', 'B'), origin, false, true);
+    check(ale_pack_word(Ale2GWordType::to, 'A', '?', 'C'), origin, true, true);
+    check(ale_pack_word(Ale2GWordType::to, '@', '?', '@'), origin, true, true);
+    check(ale_pack_word(Ale2GWordType::to, 'Q', '@', '@'), origin, true, true);
+    check(destination, origin, true, true);
 }
 
 TEST_CASE("ALE sounding and incomplete chain remain distinct across a capture gap", "[m141][reception]")
@@ -1104,6 +1452,42 @@ TEST_CASE("A lost sounding tail cannot replace a complete earlier repetition", "
         CHECK(capture.entries.front().origin == (full_first ? "N4TCW" : "N4T"));
         CHECK(capture.entries.front().kind == (full_first ? Ale2GReceptionKind::sounding : Ale2GReceptionKind::partial_frame));
         CHECK(capture.delivered_count == (full_first ? 1U : 0U));
+    }
+}
+
+TEST_CASE("A new timing origin cannot make a late conclusion certify a short destination", "[m141][reception][address-end]")
+{
+    // In a fade the first word arrived at 146 and the second at 343.
+    // The tracker restarted between them. Its indices 97 and 130 looked
+    // adjacent, turning a call to N2DX into a deliverable call to N2D.
+    constexpr std::size_t first = 146U;
+    constexpr auto limit = ale_symbols_per_word + ale_symbols_per_word / 2U;
+    for (const std::size_t spacing : {ale_symbols_per_word, limit, limit + 1U, std::size_t{197U}})
+    {
+        Capture capture{true};
+        Ale2GReceptionFramer framer;
+        framer.bind(capture);
+        Ale2GReceivedWord word{};
+        word.word = ale_pack_word(Ale2GWordType::to, 'N', '2', 'D');
+        word.symbol_index = 97U;
+        framer.accept_word(word, {1U, first * ale_samples_per_symbol});
+        word.word = ale_pack_word(Ale2GWordType::tis, 'K', 'N', '4');
+        word.symbol_index = spacing <= limit ? 146U : 130U;
+        framer.accept_word(word, {1U, (first + spacing) * ale_samples_per_symbol});
+        framer.flush();
+        if (spacing <= limit)
+        {
+            REQUIRE(capture.count == 1U);
+            CHECK(capture.delivered_count == 1U);
+            CHECK(capture.entries.front().destination == "N2D");
+        }
+        else
+        {
+            REQUIRE(capture.count == 2U);
+            CHECK(capture.delivered_count == 0U);
+            CHECK_FALSE(capture.entries.front().detail.destination_complete);
+            CHECK(capture.entries.at(1U).destination.empty());
+        }
     }
 }
 
