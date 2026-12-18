@@ -76,6 +76,7 @@ void Ale2GReceiveStream::reset() noexcept
     mStatistics = Ale2GStreamStatistics{};
     // Unrelated recording: the estimated-SNR state and its cursor go too.
     mInputCursor = 0U;
+    mSnrFloor = 0U;
     mSnrBlockFilled = 0U;
     mSnrBaseline.invalidate();
     mStagingStartSample = 0U;
@@ -96,6 +97,7 @@ void Ale2GReceiveStream::invalidate_snr_baseline() noexcept
     // fence whose symbols predate it finds no summaries and carries no figure.
     mSnrBaseline.invalidate();
     mSnrBlockFilled = 0U;
+    mSnrFloor = mInputCursor;
     clear_snr_symbols();
 }
 
@@ -215,13 +217,14 @@ void Ale2GReceiveStream::begin_search() noexcept
 }
 
 // 50K view: Establish a new symbol phase without losing retained input history.
-// Detailed view: Reset aligned decoder and SNR-summary state, then replay from a
-// phase-aligned position at or after mReplayFloor. Raw-input SNR learning is not
-// replayed. A sink callback may release alignment during replay; stop in that case.
+// Detailed view: Only a timing change during acquisition can keep older tone
+// observations. A new search or replacement of a held lock starts clean.
+// Replay from the new phase at or after mReplayFloor, without relearning noise.
 // 5th-grade view: Re-read recent samples at the new timing, but never deliver an
 // already emitted word or count the same noise samples twice.
 void Ale2GReceiveStream::adopt(std::size_t phase, float dominance) noexcept
 {
+    const bool retiming_acquisition = (mState == Ale2GStreamState::tracking) && !mHeldLock;
     mState = Ale2GStreamState::tracking;
     mOffset = phase;
     mIdleSymbols = 0U;
@@ -233,8 +236,6 @@ void Ale2GReceiveStream::adopt(std::size_t phase, float dominance) noexcept
     mLastWordMismatches = ale_acquisition_maximum_mismatches;
     mSymbolsSinceWord = 0U;
     mHaveWord = false;
-    mTracker.configure(mOptions);
-    clear_snr_symbols(); // new ordinals, new aligned history; the raw learner stays
     ++mStatistics.acquisitions;
     mStatistics.timing_offset = phase;
     mStatistics.timing_dominance = dominance;
@@ -251,9 +252,21 @@ void Ale2GReceiveStream::adopt(std::size_t phase, float dominance) noexcept
     std::uint64_t first = (history_start > mReplayFloor) ? history_start : mReplayFloor;
     first += (phase + ale_samples_per_symbol - static_cast<std::size_t>(first % ale_samples_per_symbol)) % ale_samples_per_symbol;
 
+    // The raw history holds less than one word. At a retime the old symbol
+    // ends at the cursor. Round the overlap to the nearest old boundary,
+    // including the partial symbol that will finish on subsequent input.
+    const auto overlap = static_cast<std::size_t>((first < mInputCursor) ? (mInputCursor - first) : 0U);
+    const std::size_t replace = (overlap + ale_samples_per_symbol / 2U) / ale_samples_per_symbol;
+
+    if (!retiming_acquisition || !mTracker.rewind_uncommitted(replace))
+    {
+        mTracker.configure(mOptions);
+        clear_snr_symbols();
+    }
+
     while ((first + ale_samples_per_symbol) <= mInputCursor)
     {
-        const std::size_t position = static_cast<std::size_t>(first - history_start);
+        const auto position = static_cast<std::size_t>(first - history_start);
 
         for (std::size_t index = 0U; index < ale_samples_per_symbol; ++index)
         {
@@ -345,7 +358,12 @@ void Ale2GReceiveStream::push_symbol() noexcept
     mStagingFilled = 0U;
     ++mStatistics.symbols_demodulated;
     ++mSymbolsSinceRetime;
-    ++mSymbolsSinceWord;
+    // An early word does not shorten the protection against a large
+    // timing change. Age the lock from the original ranking deadline.
+    if (!mTracker.in_ranking_period())
+    {
+        ++mSymbolsSinceWord;
+    }
     // The aligned symbol's measurement summary, keyed by the ordinal the
     // tracker is about to give it. Passive: nothing below reads it back.
     {
@@ -360,7 +378,7 @@ void Ale2GReceiveStream::push_symbol() noexcept
         summary.power = power;
         summary.first_sample = mStagingStartSample;
         summary.ordinal = mTracker.symbols_seen();
-        summary.valid = true;
+        summary.valid = mStagingStartSample >= mSnrFloor;
     }
     Ale2GReceivedWord word{};
 
@@ -416,7 +434,10 @@ void Ale2GReceiveStream::maybe_retime() noexcept
 {
     // Cheap while things are going well: a search costs 384 offsets x 16 symbols of
     // Goertzel, so it runs often only while nothing has locked and rarely once one has.
-    const std::size_t cadence = mHeldLock ? ale_stream_locked_retime_symbols : ale_stream_retime_symbols;
+    // An exact tone match settles word phase, but a small correction
+    // to symbol timing can still save the next word during a fade.
+    const bool settled = mHeldLock && !mTracker.in_ranking_period();
+    const std::size_t cadence = settled ? ale_stream_locked_retime_symbols : ale_stream_retime_symbols;
 
     if ((mSymbolsSinceRetime < cadence) || (mHistoryFilled < ale_stream_search_samples))
     {
@@ -436,7 +457,7 @@ void Ale2GReceiveStream::maybe_retime() noexcept
     // comparing a window-relative offset with one from another window would be off by
     // the windows' distance modulo a symbol.
     const Ale2GTimingEstimate timing = ale_search_symbol_timing(window, mOptions.remove_tone_background);
-    const std::size_t window_phase = static_cast<std::size_t>(window_start_sample() % ale_samples_per_symbol);
+    const auto window_phase = static_cast<std::size_t>(window_start_sample() % ale_samples_per_symbol);
     const std::size_t held = (mOffset + ale_samples_per_symbol - window_phase) % ale_samples_per_symbol;
     mHeldPeak *= ale_stream_held_peak_decay;
 
@@ -590,7 +611,7 @@ void Ale2GReceiveStream::consume(float sample) noexcept
         if (window_has_signal(window))
         {
             const Ale2GTimingEstimate timing = ale_search_symbol_timing(window, mOptions.remove_tone_background);
-            const std::size_t window_phase = static_cast<std::size_t>(window_start_sample() % ale_samples_per_symbol);
+            const auto window_phase = static_cast<std::size_t>(window_start_sample() % ale_samples_per_symbol);
             adopt((window_phase + timing.offset) % ale_samples_per_symbol, timing.dominance);
         }
         else

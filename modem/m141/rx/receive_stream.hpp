@@ -27,8 +27,9 @@ partially assembled word. Loss of an established word lock returns to search;
 release_alignment() also permits the frame layer to signal a completed burst.
 
 Adopting a phase replays retained audio, with a replay floor at the last emitted
-word. This preserves early samples needed for acquisition without delivering the
-same word twice. The SNR learner consumes each raw input sample once, independently
+word. During initial acquisition only, the tracker can keep older tone observations
+that precede the replay. A new search never inherits them.
+The SNR learner consumes each raw input sample once, independently
 of that replay, so acquisition cannot turn one quiet interval into multiple
 baseline observations.
 
@@ -95,34 +96,19 @@ inline constexpr std::size_t ale_stream_search_samples = ale_stream_search_symbo
 inline constexpr std::size_t ale_stream_history_symbols = (2U * ale_stream_search_symbols) + 1U;
 inline constexpr std::size_t ale_stream_history_samples = ale_stream_history_symbols * ale_samples_per_symbol;
 
-// Grace given to word-phase acquisition after symbol timing is acquired, before the
-// alignment is judged wrong and the search runs again.
-//
-// SIZED FROM THE WORST CASE, not chosen. Word-phase acquisition cannot emit until the
-// 49-symbol ring has filled (49), the first acceptable candidate may not appear until
-// the end of the following word period (+49), and acquisition then ranks candidates to
-// a deadline a full period after that one (+49) before committing - about 147 symbols
-// in the worst case. A two-period grace would expire before that commitment and
-// restart acquisition. Four periods allows the candidate ranking to finish.
-//
-// AFTER a lock has been held, this does not apply - loss of lock is the trigger. See
-// receive_stream.cpp: a fixed idle count longer than a transmitter turnaround (Tt, one
-// second) cannot re-acquire between two legs of a handshake.
-inline constexpr std::size_t ale_stream_acquire_symbols = 4U * ale_symbols_per_word;
-
 // Mean-square below which a search window is treated as silence and not searched. This
 // is an efficiency gate, NOT a detection threshold - see the header comment for why no
 // threshold here can be one. This absolute input-scale limit also rejects very small
 // inputs; it is not a calibrated RF sensitivity limit.
 inline constexpr float ale_stream_silence_power = 1.0e-9F;
 
-// How often the timing search is re-run while word phase has NOT yet locked. One search
-// window: a transmission that starts while the stream is sitting on an alignment taken
+// Keep the fast timing search through the first ranking period, even if an
+// early word has already set the phase. A transmission arriving on a phase taken
 // from noise can be reconsidered every search window instead of waiting out the
 // acquisition grace. This is a search cadence, not a guaranteed detection latency.
 inline constexpr std::size_t ale_stream_retime_symbols = ale_stream_search_symbols;
 
-// How often the timing search is re-run once word phase HAS locked. Much rarer than
+// Timing search interval after lock and the initial ranking period. Much rarer than
 // the unlocked cadence: a search scores candidate offsets over a multi-symbol window, and a lock
 // that is producing words is evidence the alignment is serviceable. A four-word-period interval
 // reduces search overhead while still allowing correction of an alignment acquired
@@ -154,8 +140,8 @@ inline constexpr float ale_stream_held_peak_decay = 0.85F;
 
 // How far a re-searched alignment must move before it is adopted, in samples.
 //
-// A tolerance is REQUIRED, not a refinement: word-phase acquisition needs about 147
-// uninterrupted symbols, and adopting an alignment resets it. Without a dead band the
+// Word-phase acquisition can require about 147
+// uninterrupted symbols, and a timing change replaces recent observations. Without a dead band the
 // search's own sample-level jitter would restart acquisition every 17 symbols and word
 // phase could never lock at all. The tolerance trades timing precision for a stable
 // acquisition interval; it is an implementation policy.
@@ -289,8 +275,8 @@ private:
     float mHeldPeak{};          // the held alignment's recent best score, decaying (ale_stream_held_peak_decay)
     std::size_t mStagingSkip{}; // samples to skip before staging resumes (a nudge to a later boundary)
 
-    // The last word this alignment emitted: its re-encode residual, and how many symbols
-    // ago it arrived. maybe_retime() needs both to tell a frame that is still arriving
+    // The last word's residual and age for retiming. An early first word stays
+    // at age zero through the original ranking period. Distinguish a frame arriving
     // CLEANLY from one that is not, because adopting a new alignment mid-frame resets word
     // phase and costs about three words while it re-acquires - which a five-word
     // acknowledgment cannot absorb. Reset by adopt(), since they describe one alignment.
@@ -308,6 +294,7 @@ private:
     // every measurement position below is this cursor's value. Replay inside
     // adopt() re-reads samples already counted and never advances it.
     std::uint64_t mInputCursor{};
+    std::uint64_t mSnrFloor{}; // earliest raw sample eligible for measurement, even on replay
     // The fixed-phase 8 ms baseline block, cut from the raw input regardless
     // of state, alignment or chunking.
     std::array<float, ale_snr_block_samples> mSnrBlock{};
@@ -319,9 +306,8 @@ private:
     std::uint64_t mStagingStartSample{};
     // Per aligned pushed symbol: its 8-bin power and first sample, keyed by
     // the tracker's own symbol ordinal. 128 covers a 49-symbol word delivered
-    // up to 48 symbols late, with margin. Cleared whenever the aligned
-    // history restarts (adopt, begin_search, reset, the SNR fence) - never
-    // the raw learner on a retime.
+    // up to 48 symbols late, with margin. A timing refinement replaces the
+    // same suffix as the tracker. A fresh search or SNR fence clears the lot.
     struct SnrSymbolSummary
     {
         double power{};

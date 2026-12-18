@@ -5,6 +5,7 @@
 
 #include "modem/m141/orderwire/ale_lqa.hpp"
 #include "modem/m141/orderwire/ale_orderwire.hpp"
+#include "modem/m141/words/ale_address.hpp"
 #include "modem/m141/words/ale_frame.hpp"
 
 #include <algorithm>
@@ -53,7 +54,10 @@ static_assert(Ale2GReceptionDetails::command_capacity >= ale_max_frame_elements)
 
 [[nodiscard]] bool address_complete(const Ale2GFrameElement* element) noexcept
 {
-    return element != nullptr && element->complete() && element->view().size() <= ale_max_address_characters;
+    // A plausible Golay decode can leave a control character or a forbidden
+    // special pattern in an otherwise intact chain. Keep the raw observation
+    // but never admit that identity to a station, even in recovery mode.
+    return element != nullptr && element->complete() && element->view().size() <= ale_max_address_characters && ale_classify_address(element->view()) != Ale2GAddressKind::invalid;
 }
 
 [[nodiscard]] bool address_too_long(const Ale2GFrameElement* element) noexcept
@@ -133,6 +137,17 @@ void Ale2GReceptionFramer::latch(const Status published) noexcept
 
 void Ale2GReceptionFramer::accept_word(const Ale2GReceivedWord& word, Ale2GSamplePosition position, bool include_snr) noexcept
 {
+    // Reacquisition restarts the tracker's symbol index. Two indices can
+    // look adjacent across a fade even though the input clock proves they
+    // cannot be neighbours. Close the prefix before the new word can
+    // confirm a shortened address or continue its text.
+    constexpr auto adjacent_samples = ale_adjacent_word_limit_symbols * ale_samples_per_symbol;
+    if (mHavePreviousSymbol && (word.symbol_index > mPreviousSymbol) && (word.symbol_index - mPreviousSymbol <= ale_adjacent_word_limit_symbols) &&
+        (position.sample_index - mLastWord.sample_index > adjacent_samples))
+    {
+        flush();
+    }
+
     const bool ended_previous = mAssembler.add(word);
 
     if (ended_previous)
@@ -244,10 +259,12 @@ void Ale2GReceptionFramer::describe_frame(const Ale2GReceivedFrame& frame) noexc
     const auto* destination = frame.destination();
     mDetails.conclusion = conclusion(origin);
     // An unpadded final address may be a lost-tail prefix. Soundings need
-    // an observed end before publishing a station identity. Addressed frames
-    // retain their existing rule: valid short replies have no end marker.
+    // an observed end before publishing a station identity. The final
+    // origin of an addressed reply can legitimately have no end marker.
     mDetails.origin_complete = address_complete(origin) && (!frame.is_sounding() || !origin->end_unconfirmed);
-    mDetails.destination_complete = address_complete(destination);
+    // A destination always has a following element. TO K3X and a gap
+    // could be a call to K3XYZ, even after several scanning repeats.
+    mDetails.destination_complete = address_complete(destination) && !destination->end_unconfirmed;
     mDetails.chain_broken = std::ranges::any_of(frame.view(), &Ale2GFrameElement::chain_broken);
     mDetails.truncated = frame.overflow_elements != 0U || std::ranges::any_of(frame.view(), &Ale2GFrameElement::truncated) || address_too_long(origin) || address_too_long(destination);
     mDetails.acquired_mid_chain = frame.acquired_mid_chain;
